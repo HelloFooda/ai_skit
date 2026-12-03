@@ -2,25 +2,38 @@
 import { computed, onMounted, ref, watch } from "vue";
 import {
   approveAssetPrompt,
+  deleteAssetNovel,
+  deleteAssetPrompt,
   getAssetDocument,
   getAssetPrompt,
   listAssetChapters,
   listAssetNovels,
   listAssetPrompts,
+  listAssetTrash,
   mediaFileUrl,
+  purgeAllAssetTrash,
+  purgeAssetTrash,
+  restoreAssetTrash,
   regenerateAssetPrompt,
   saveAssetPrompt,
+  type AssetDeleteResult,
   type ChapterEntry,
+  type TrashItem,
   type MediaImageRecord,
   type NovelAssetSummary,
   type PromptDetail,
   type PromptEntry,
-  type PromptStatus,
 } from "./api";
 import { useAssetMedia } from "./useAssetMedia";
 import RefineDrawer from "./RefineDrawer.vue";
+import VideoPromptPanel from "./VideoPromptPanel.vue";
 
 const props = withDefaults(defineProps<{ preferNovel?: string }>(), { preferNovel: "" });
+/**
+ * 小说增删要通知父组件：对话页的「已归档小说」下拉是 App 自己拉的，
+ * 删完不通知它，下拉里就还留着已经删掉的小说。
+ */
+const emit = defineEmits<{ "novels-changed": [] }>();
 
 const novels = ref<NovelAssetSummary[]>([]);
 const selectedNovel = ref("");
@@ -39,9 +52,42 @@ const draft = ref("");
 const saving = ref(false);
 const showCompare = ref(false);
 
-// 章节文档只读抽屉
-const openDoc = ref<{ path: string; name: string; body: string } | null>(null);
-const docLoading = ref(false);
+// 删除确认：两级（条目 / 整本小说）。删除不可逆，一律先过确认框。
+const deleteTarget = ref<{
+  kind: "prompt" | "novel";
+  /** 条目删除用 prompt_id；小说删除用小说名 */
+  key: string;
+  label: string;
+  /** 连带会删掉什么，写在确认框里让人看清代价 */
+  detail: string;
+} | null>(null);
+const deleteBusy = ref(false);
+/** 最近一次删除的回告：留在页面上供用户照路径去磁盘找回 */
+const lastDeleted = ref<AssetDeleteResult | null>(null);
+const trashCount = ref(0);
+/** 回收站面板：列表 + 打开状态。之前只在顶栏写了个「N 项」小字，用户根本找不到 */
+const showTrash = ref(false);
+const trashItems = ref<TrashItem[]>([]);
+const trashBusy = ref(false);
+/** 彻底删除的二次确认：这是全项目唯一「按下去就永久消失」的操作 */
+const purgeTarget = ref<{ kind: "one" | "all"; name: string; label: string; files: number } | null>(
+  null,
+);
+const trashEntryTitle = computed(() =>
+  trashCount.value
+    ? `打开回收站（assets/_trash/），里面有 ${trashCount.value} 项`
+    : "打开回收站（assets/_trash/），当前为空",
+);
+
+// 章节弹框：分镜 + 站位并排只读，出片入口也在这里（不再挂在列表行上）
+const openChapter = ref<ChapterEntry | null>(null);
+/** 章节目录名 → 文档名 → 正文。按需加载，只读 */
+const chapterDocs = ref<Record<string, Record<string, string>>>({});
+const chapterLoading = ref(false);
+const chapterTab = ref<"storyboard" | "blocking">("storyboard");
+
+// 视频提示词 + 投产面板：按章打开（S6 正文 → S7 出片）
+const videoChapter = ref("");
 
 // ---------------------------------------------------------------- 出图（S7 设定图）
 // 出图状态与请求统一走共享层，和对话页资产抽屉共用同一套确认码 / 闸门逻辑。
@@ -84,11 +130,11 @@ const CATEGORY_LABELS: Record<string, string> = {
   prop: "道具",
   chapter: "章节",
 };
-const STATUS_LABELS: Record<PromptStatus, string> = {
-  draft: "模板生成",
-  edited: "已编辑",
-  approved: "已定稿",
-};
+/*
+ * 状态不再用徽章文字展示（右侧小字已按用户要求去掉），改由行底色暗示：
+ * `.entry-btn.approved` 是绿底，draft/edited 是默认底。这样列表干净，
+ * 「哪条定稿了」仍一眼可辨，而「仅看未定稿」筛选照旧按 entry.status 工作。
+ */
 
 /** 分类目录的固定顺序，与后端 asset_store.CATEGORY_DIRS + CHAPTER_DIR 一致 */
 const CATEGORY_ORDER = ["character", "scene", "prop", "chapter"];
@@ -97,10 +143,16 @@ const CATEGORY_ORDER = ["character", "scene", "prop", "chapter"];
 interface TreeRow {
   /** 条目名目录，如「唐欣妍」「第1章」 */
   dir: string;
-  /** 目录里的文件名，如「唐欣妍-图片提示词.md」「分镜.md」 */
+  /** 目录里的文件名，如「唐欣妍-图片提示词.md」；章节行是汇总标签「分镜 + 站位」 */
   file: string;
   entry?: PromptEntry;
   docPath?: string;
+  /**
+   * 章节行：一个章节目录 = 一行，点开是一个弹框同时看分镜与站位。
+   * 之前是「一份文档一行」，同一章的 分镜/站位 散在两行、还各占一个出片按钮，
+   * 既重复又容易点错——章节是**一个创作单元**，入口就该是一个。
+   */
+  chapter?: ChapterEntry;
 }
 
 /** 树上一个分类：固定中文目录名 + 其下条目 */
@@ -143,15 +195,17 @@ const tree = computed<CategoryNode[]>(() => {
     buckets.set(entry.category, node);
   }
 
-  // 章节：一个目录一行（列出目录内所有 md），按标题名搜索
+  // 章节：**一个章节目录一行**（分镜 + 站位合并进同一个弹框），按标题与文档名搜索
   if (!onlyUnapproved.value) {
     for (const chapter of chapters.value) {
       const names = chapter.docs.map((d) => d.name);
       if (!hit(chapter.title, ...names)) continue;
       const node = buckets.get("chapter") ?? { key: "chapter", folder: "章节", rows: [] };
-      for (const doc of chapter.docs) {
-        node.rows.push({ dir: chapter.title, file: doc.name, docPath: doc.path });
-      }
+      node.rows.push({
+        dir: chapter.title,
+        file: names.join(" + ") || "（空目录）",
+        chapter,
+      });
       buckets.set("chapter", node);
     }
   }
@@ -193,11 +247,26 @@ const detailSegments = computed(() =>
   (detail.value?.path ?? "").split("/").filter(Boolean),
 );
 
-const docSegments = computed(() => (openDoc.value?.path ?? "").split("/").filter(Boolean));
-
 const selectedSummary = computed(() =>
   novels.value.find((n) => n.name === selectedNovel.value) ?? null,
 );
+
+/**
+ * 清空所有「属于某本小说」的视图状态。
+ *
+ * **必须集中在一个函数里**：这些状态来自三个不同接口（`/novels` 摘要、`/prompts` 条目、
+ * `/chapters` 章节），各自独立赋值。早先只清 `entries` 漏了 `chapters`，于是删完最后一本
+ * 小说后页面一边显示「还没有归档资产」、一边把上一本的 3 个章节挂在树上。
+ * 以后新增同类状态（比如出图索引），只要加进这里就不会再漏。
+ */
+function resetNovelView() {
+  entries.value = [];
+  chapters.value = [];
+  openId.value = "";
+  detail.value = null;
+  openChapter.value = null;
+  chapterDocs.value = {};
+}
 
 async function loadNovels(prefer?: string) {
   loading.value = true;
@@ -206,9 +275,8 @@ async function loadNovels(prefer?: string) {
     novels.value = await listAssetNovels();
     const target = prefer && novels.value.some((n) => n.name === prefer) ? prefer : novels.value[0]?.name;
     selectedNovel.value = target ?? "";
-    if (!target) {
-      entries.value = [];
-    }
+    // 一本小说都不剩（比如刚删完最后一本）：整块视图状态必须一起清，见 resetNovelView
+    if (!target) resetNovelView();
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -217,12 +285,20 @@ async function loadNovels(prefer?: string) {
 }
 
 async function loadPrompts() {
-  if (!selectedNovel.value) return;
+  if (!selectedNovel.value) {
+    // 没有小说可读：清空而不是留旧值。裸 return 会让上一本的章节继续显示。
+    resetNovelView();
+    return;
+  }
   loading.value = true;
   error.value = "";
+  // 先清详情再拉列表：否则切换小说时右侧详情会短暂停在上一本的条目上。
+  // entries / chapters 不在这里清——它们紧接着就被 Promise 结果覆盖，
+  // 提前清会让列表闪一下空白。
   detail.value = null;
   openId.value = "";
-  openDoc.value = null;
+  openChapter.value = null;
+  chapterDocs.value = {};
   try {
     const [promptList, chapterList] = await Promise.all([
       listAssetPrompts(selectedNovel.value),
@@ -243,7 +319,10 @@ watch(selectedNovel, loadPrompts);
 
 // 组件是 v-else 懒挂载：点 tab 那一次父组件的 ref 调用发生在挂载前会落空，
 // 所以组件自己挂载时必须拉一次列表，否则首次进入资产库永远是空的。
-onMounted(() => loadNovels(props.preferNovel));
+onMounted(async () => {
+  await loadNovels(props.preferNovel);
+  await refreshTrash();
+});
 
 async function open(id: string) {
   openId.value = id;
@@ -262,27 +341,57 @@ async function open(id: string) {
   }
 }
 
-async function openDocFile(path: string, name: string) {
+/**
+ * 打开章节弹框：一次把该章所有文档拉齐，默认停在分镜页。
+ *
+ * 分镜是 S6 的输入、站位是分镜的走位标尺，两者必须对照着看才有意义
+ * （站位写了「画面左侧｜朝右」，分镜的运镜/轴线才读得通）。分成两个弹框
+ * 就逼着用户来回切、还会丢滚动位置，所以合到一个框里左右并排。
+ */
+async function openChapterDrawer(chapter: ChapterEntry) {
   if (!selectedNovel.value) return;
   openId.value = "";
   detail.value = null;
-  openDoc.value = { path, name, body: "" };
-  docLoading.value = true;
+  openChapter.value = chapter;
+  chapterTab.value = chapter.docs.some((d) => d.name === "分镜.md")
+    ? "storyboard"
+    : "blocking";
+  chapterLoading.value = true;
   error.value = "";
+  const title = chapter.title;
   try {
-    const doc = await getAssetDocument(selectedNovel.value, path);
-    openDoc.value = { path: doc.path, name: doc.name, body: doc.body };
-  } catch (e: unknown) {
-    error.value = e instanceof Error ? e.message : String(e);
+    // 并发拉取：一份失败不影响另一份，缺的显示空态而不是整框报错
+    const bodies = await Promise.all(
+      chapter.docs.map(async (doc) => {
+        try {
+          const got = await getAssetDocument(selectedNovel.value, doc.path);
+          return [doc.name, got.body] as const;
+        } catch {
+          return [doc.name, ""] as const;
+        }
+      }),
+    );
+    chapterDocs.value = { ...chapterDocs.value, [title]: Object.fromEntries(bodies) };
   } finally {
-    docLoading.value = false;
+    chapterLoading.value = false;
   }
 }
+
+/** 当前章节某份文档的正文；没加载到返回空串 */
+function chapterBody(name: string): string {
+  const title = openChapter.value?.title ?? "";
+  return chapterDocs.value[title]?.[name] ?? "";
+}
+
+/** 章节弹框里是否有可出片的分镜（出片按钮按这个禁用） */
+const chapterHasStoryboard = computed(() =>
+  Boolean(openChapter.value?.docs.some((d) => d.name === "分镜.md")),
+);
 
 function close() {
   openId.value = "";
   detail.value = null;
-  openDoc.value = null;
+  openChapter.value = null;
   lightbox.value = null;
   closeMedia();
 }
@@ -300,9 +409,18 @@ watch(refineApplying, async (now, was) => {
   }
 });
 
+/**
+ * 重新拉取小说摘要 + 当前小说的条目。
+ *
+ * **必须显式调 `loadPrompts`**：`loadNovels` 只刷新小说列表，而
+ * `watch(selectedNovel, loadPrompts)` 在小说名没变时不会触发——只调 `loadNovels`
+ * 会让删除/保存后列表停在旧数据上（删掉的条目还挂在树上，点进去 400）。
+ */
 async function refreshList() {
+  const keepId = openId.value;
   await loadNovels(selectedNovel.value);
-  if (openId.value) await open(openId.value);
+  await loadPrompts();
+  if (keepId && entries.value.some((e) => e.id === keepId)) await open(keepId);
 }
 
 async function save() {
@@ -345,6 +463,178 @@ async function regenerate() {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
     saving.value = false;
+  }
+}
+
+// ---------------------------------------------------------------- 删除
+
+/** 打开条目删除确认：一个条目 = 一份资产事实 + 提示词 + 已出图 */
+function askDeletePrompt(entry: PromptEntry) {
+  const images = imagesOf(entry.id).length;
+  deleteTarget.value = {
+    kind: "prompt",
+    key: entry.id,
+    label: entry.asset_name,
+    detail: [
+      `${entry.category === "character" ? "角色" : entry.category === "scene" ? "场景" : "道具"}条目目录整体删除`,
+      "资产设定 + 提示词 + 备份副本",
+      images ? `已出 ${images} 张设定图` : "无已出图",
+    ].join(" · "),
+  };
+}
+
+/** 打开整本小说删除确认：连带媒体与任务记录 */
+function askDeleteNovel() {
+  const s = selectedSummary.value;
+  if (!s) return;
+  deleteTarget.value = {
+    kind: "novel",
+    key: s.name,
+    label: s.title || s.name,
+    detail: [
+      `${s.entries} 条资产`,
+      `${s.chapters} 章文档`,
+      "全部设定图与视频",
+      "任务记录与资损告警流",
+      "（全局额度账本保留不动）",
+    ].join(" · "),
+  };
+}
+
+async function confirmDelete() {
+  const target = deleteTarget.value;
+  if (!target || deleteBusy.value) return;
+  deleteBusy.value = true;
+  error.value = "";
+  try {
+    const result =
+      target.kind === "prompt"
+        ? await deleteAssetPrompt(target.key)
+        : await deleteAssetNovel(target.key);
+    lastDeleted.value = result;
+    deleteTarget.value = null;
+    // 删的是当前打开的条目 / 小说：先关掉详情，避免停留在已不存在的资源上
+    if (target.kind === "prompt" && openId.value === target.key) close();
+    if (target.kind === "novel") {
+      close();
+      const rest = novels.value.filter((n) => n.name !== target.key);
+      selectedNovel.value = rest[0]?.name ?? "";
+      await loadNovels(selectedNovel.value);
+      // 通知 App 刷新对话页的候选下拉，否则删掉的小说还在那里
+      emit("novels-changed");
+    } else {
+      await refreshList();
+    }
+    await refreshTrash();
+    notice.value =
+      target.kind === "prompt"
+        ? `已删除「${target.label}」，可从 ${result.trash_path} 找回`
+        : `已删除小说「${target.label}」，可从 ${result.trash_path} 找回`;
+  } catch (e: unknown) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    deleteBusy.value = false;
+  }
+}
+
+/**
+ * 刷新回收站。
+ *
+ * 之前只在顶栏写「回收站 N 项」小字，用户反馈「根本没看到回收站」——一个数字
+ * 不是入口。现在同时存列表，顶栏那个数字是**按钮**，点开是能看内容、能恢复的面板。
+ */
+async function refreshTrash() {
+  try {
+    trashItems.value = await listAssetTrash();
+    trashCount.value = trashItems.value.length;
+  } catch {
+    trashItems.value = [];
+    trashCount.value = 0; // 回收站读不到不该阻断主流程
+  }
+}
+
+/** `20261203-192800` → `2026-12-03 19:28`，回收站里看时间戳比看紧凑串直观 */
+function formatTrashTime(raw: string): string {
+  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})/.exec(raw);
+  return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}` : raw;
+}
+
+async function openTrash() {
+  showTrash.value = true;
+  await refreshTrash();
+}
+
+/** 从回收站恢复一项：挪回目录 + 补回清单索引，然后刷新两侧 */
+/** 打开「彻底删除」确认：单项 */
+function askPurgeOne(item: TrashItem) {
+  purgeTarget.value = {
+    kind: "one",
+    name: item.name,
+    label: item.label,
+    files: item.files,
+  };
+}
+
+/** 打开「清空回收站」确认：列出总项数与总文件数，让人看清代价 */
+function askPurgeAll() {
+  purgeTarget.value = {
+    kind: "all",
+    name: "",
+    label: "回收站全部内容",
+    files: trashItems.value.reduce((n, i) => n + i.files, 0),
+  };
+}
+
+/**
+ * 执行彻底删除。
+ *
+ * 这是**唯一真正抹盘**的操作，删了就没了——所以走独立确认框，且文案必须写明
+ * 「不可恢复」，不能用和普通删除一样的措辞（普通删除只是移到回收站，能找回）。
+ */
+async function confirmPurge() {
+  const target = purgeTarget.value;
+  if (!target || trashBusy.value) return;
+  trashBusy.value = true;
+  error.value = "";
+  try {
+    const result =
+      target.kind === "one"
+        ? await purgeAssetTrash(target.name)
+        : await purgeAllAssetTrash();
+    purgeTarget.value = null;
+    await refreshTrash();
+    notice.value =
+      target.kind === "one"
+        ? `已彻底删除「${target.label}」，${result.files} 个文件永久消失`
+        : `已清空回收站：${result.purged} 项 / ${result.files} 个文件永久消失`;
+  } catch (e: unknown) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    trashBusy.value = false;
+  }
+}
+
+async function restoreOne(item: TrashItem) {
+  if (trashBusy.value) return;
+  trashBusy.value = true;
+  error.value = "";
+  try {
+    const result = await restoreAssetTrash(item.name);
+    await refreshTrash();
+    // 恢复的是当前小说：直接把条目列表也刷出来，不用用户再点一次
+    if (result.novel === selectedNovel.value) {
+      await refreshList();
+    } else {
+      await loadNovels(selectedNovel.value);
+    }
+    emit("novels-changed");
+    notice.value = `已恢复「${item.label}」${
+      result.entries ? `，补回 ${result.entries} 条索引` : ""
+    }`;
+  } catch (e: unknown) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    trashBusy.value = false;
   }
 }
 
@@ -391,6 +681,28 @@ defineExpose({ loadNovels });
         {{ selectedSummary.approved }} 已定稿<template v-if="selectedSummary.chapters">
           / {{ selectedSummary.chapters }} 章</template>
       </span>
+      <!-- 整本小说删除：连带媒体与任务记录，代价写在确认框里 -->
+      <button
+        v-if="selectedSummary"
+        class="ghost danger"
+        :disabled="loading"
+        :title="`删除小说「${selectedSummary.title}」及其全部资产、图片、视频`"
+        @click="askDeleteNovel"
+      >
+        删除本小说
+      </button>
+      <!--
+        回收站入口：必须**常驻可点**。之前只在有内容时显示一行灰字「回收站 N 项」，
+        用户既不知道能点、空的时候又完全看不到这个功能——等于没有回收站。
+      -->
+      <button
+        class="ghost trash-entry"
+        :class="{ active: showTrash }"
+        :title="trashEntryTitle"
+        @click="openTrash"
+      >
+        回收站<template v-if="trashCount"> {{ trashCount }}</template>
+      </button>
     </div>
 
     <p v-if="!novels.length && !loading" class="empty">
@@ -431,12 +743,28 @@ defineExpose({ loadNovels });
                 <span class="entry-dir">{{ item.dir }}/</span>
                 <span class="entry-file">{{ item.file }}</span>
               </span>
-              <span class="entry-meta">
-                <span class="mono small">{{ item.entry.img_id }}</span>
-                <span class="badge" :class="item.entry.status">
-                  {{ STATUS_LABELS[item.entry.status] }}
-                </span>
-              </span>
+            </button>
+            <!--
+              删除：高危操作，所以做成「平时隐身、悬停才出现」的低存在感图标。
+              20 个条目各摆一个粉色方块会把列表变成警告墙，真正想删的人反而不容易
+              找到目标行——危险动作要克制，不能靠扎眼取胜。
+              触摸设备没有 hover，用 @media (hover: none) 让它常驻但仍是灰的。
+            -->
+            <button
+              class="row-action del"
+              :title="`删除「${item.entry.asset_name}」及其提示词与已出图`"
+              :aria-label="`删除「${item.entry.asset_name}」`"
+              @click.stop="askDeletePrompt(item.entry)"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  d="M5 7h14M10 7V5.5A1.5 1.5 0 0 1 11.5 4h1A1.5 1.5 0 0 1 14 5.5V7M6.5 7l.8 11.2A1.8 1.8 0 0 0 9.1 20h5.8a1.8 1.8 0 0 0 1.8-1.8L17.5 7"
+                />
+              </svg>
             </button>
             <!-- 缩略图：点进条目详情，提示词 / 全部版本 / 迭代入口都在同一页 -->
             <button
@@ -453,20 +781,22 @@ defineExpose({ loadNovels });
               <span class="thumb-badge">v{{ currentImage(item.entry.id)!.version }}</span>
             </button>
           </div>
-          <button
-            v-else
-            class="entry-btn doc"
-            :title="`查看 ${item.docPath}`"
-            @click="openDocFile(item.docPath ?? '', item.file)"
-          >
-            <span class="entry-main">
-              <span class="entry-dir">{{ item.dir }}/</span>
-              <span class="entry-file">{{ item.file }}</span>
-            </span>
-            <span class="entry-meta">
-              <span class="badge doc-badge">只读</span>
-            </span>
-          </button>
+          <!--
+            章节行：一个章节目录一行。点开是居中弹框，分镜与站位并排对照，
+            「出片」也放进框头——章节的入口只留一个，不再在列表行上散落按钮。
+          -->
+          <div v-else class="entry-row">
+            <button
+              class="entry-btn doc"
+              :title="`打开 ${item.dir}：分镜 + 角色站位`"
+              @click="item.chapter && openChapterDrawer(item.chapter)"
+            >
+              <span class="entry-main">
+                <span class="entry-dir">{{ item.dir }}/</span>
+                <span class="entry-file">{{ item.file }}</span>
+              </span>
+            </button>
+          </div>
         </li>
       </ul>
     </section>
@@ -675,32 +1005,233 @@ defineExpose({ loadNovels });
       </aside>
     </div>
 
-    <!-- 章节文档：只读查看，不提供编辑（章节由生成阶段产出，不在三态管理内） -->
-    <div v-if="openDoc" class="drawer-mask" @click.self="close">
-      <aside class="drawer">
+    <!--
+      回收站面板：把 assets/_trash/ 里的东西摊开给人看。
+      删除走回收站而不是抹盘，但如果用户看不到这个目录，「能恢复」就是空话。
+    -->
+    <div v-if="showTrash" class="drawer-mask detail-mask trash-mask" @click.self="showTrash = false">
+      <aside class="drawer detail-drawer trash-drawer">
         <div class="drawer-head">
-          <div>
-            <b>{{ openDoc.name }}</b>
-            <span class="muted small"> · 只读</span>
-          </div>
-          <button class="ghost" @click="close">关闭</button>
+          <b>回收站</b>
+          <span class="muted small">· {{ trashItems.length }} 项 · assets/_trash/</span>
+          <span class="head-spacer"></span>
+          <!-- 清空：全项目唯一一个「一按下去很多东西永久消失」的入口，必须二次确认 -->
+          <button
+            v-if="trashItems.length"
+            class="ghost danger-ghost"
+            :disabled="trashBusy"
+            @click="askPurgeAll"
+          >
+            清空回收站
+          </button>
+          <button class="ghost" @click="showTrash = false">关闭</button>
         </div>
-        <p class="muted small path">
-          <template v-for="(seg, i) in docSegments" :key="i">
-            <span :class="i < docSegments.length - 1 ? 'seg-dir' : 'seg-file'">{{ seg }}</span
-            ><span v-if="i < docSegments.length - 1" class="sep">/</span>
-          </template>
+        <p class="muted small trash-tip">
+          删除的资产与小说都移到了这里，没有从磁盘消失。点「恢复」可原样放回——
+          连同清单索引一起补回，恢复后立刻出现在资产库里。
         </p>
-        <div class="editor-head">
-          <span>正文（Markdown）</span>
-          <span class="actions-mini">
-            <button class="ghost" @click="copy(openDoc.body, '正文')">复制</button>
-          </span>
-        </div>
-        <pre v-if="!docLoading" class="readonly">{{ openDoc.body }}</pre>
-        <p v-else class="muted small">读取中…</p>
+        <p v-if="error" class="err">{{ error }}</p>
+        <p v-if="notice" class="notice">{{ notice }}</p>
+
+        <p v-if="!trashItems.length" class="empty">回收站是空的。</p>
+        <ul v-else class="trash-list">
+          <li v-for="item in trashItems" :key="item.name" class="trash-item">
+            <div class="trash-main">
+              <span class="trash-label">
+                <span class="trash-kind" :class="item.kind">
+                  {{ item.kind === "novel" ? "整本小说" : item.kind === "prompt" ? "资产" : "未知" }}
+                </span>
+                {{ item.label }}
+              </span>
+              <span class="trash-meta">
+                删除于 {{ formatTrashTime(item.deleted_at) }} · {{ item.files }} 个文件
+              </span>
+              <code class="trash-path">{{ item.path }}</code>
+            </div>
+            <div class="trash-actions">
+              <button
+                class="ghost"
+                :disabled="trashBusy"
+                :title="
+                  item.restorable
+                    ? `把「${item.label}」放回原位并补回清单索引`
+                    : '这一项没有索引快照，只能手工从磁盘挪回'
+                "
+                @click="restoreOne(item)"
+              >
+                恢复
+              </button>
+              <button
+                class="ghost danger-ghost"
+                :disabled="trashBusy"
+                :title="`彻底删除「${item.label}」，${item.files} 个文件永久消失，不可恢复`"
+                @click="askPurgeOne(item)"
+              >
+                彻底删除
+              </button>
+            </div>
+          </li>
+        </ul>
       </aside>
     </div>
+
+    <!--
+      彻底删除确认：与普通删除分开。普通删除只是移到回收站（能找回），
+      这个是**真删盘**——措辞必须不同，否则用户会以为还能恢复。
+    -->
+    <div v-if="purgeTarget" class="drawer-mask confirm-mask purge-mask" @click.self="purgeTarget = null">
+      <aside class="confirm-card purge-card">
+        <div class="confirm-head purge-head">
+          <span class="purge-icon" aria-hidden="true">⚠</span>
+          {{ purgeTarget.kind === "all" ? "清空回收站" : "彻底删除" }}
+        </div>
+        <p class="confirm-detail">
+          {{ purgeTarget.label }} · {{ purgeTarget.files }} 个文件
+        </p>
+        <p class="purge-warn">
+          这些文件会<strong>从磁盘永久删除，无法恢复</strong>，也不会再出现在资产库里。
+          只是不想要了、但可能后悔的话，请改用「恢复」或直接关闭。
+        </p>
+        <p v-if="error" class="err">{{ error }}</p>
+        <div class="confirm-actions">
+          <button class="ghost" :disabled="trashBusy" @click="purgeTarget = null">取消</button>
+          <button class="danger-solid" :disabled="trashBusy" @click="confirmPurge">
+            {{ trashBusy ? "删除中…" : "确认永久删除" }}
+          </button>
+        </div>
+      </aside>
+    </div>
+
+    <!--
+      删除确认：两级共用。删除不可逆，所以把「连带会删掉什么」摆出来，
+      并明确说明是移入回收站而不是抹盘——用户才知道还有退路。
+    -->
+    <div v-if="deleteTarget" class="drawer-mask confirm-mask" @click.self="deleteTarget = null">
+      <aside class="confirm-card">
+        <div class="confirm-head">
+          <b>
+            删除{{ deleteTarget.kind === "novel" ? "整本小说" : "资产条目" }} ·
+            {{ deleteTarget.label }}
+          </b>
+        </div>
+        <p class="confirm-detail">{{ deleteTarget.detail }}</p>
+        <p class="confirm-note">
+          删除后移入 <code>assets/_trash/</code>，不会立即从磁盘消失；需要时可手工挪回。
+        </p>
+        <p v-if="error" class="err">{{ error }}</p>
+        <div class="confirm-actions">
+          <button class="ghost" :disabled="deleteBusy" @click="deleteTarget = null">取消</button>
+          <button class="danger-solid" :disabled="deleteBusy" @click="confirmDelete">
+            {{ deleteBusy ? "删除中…" : "确认删除" }}
+          </button>
+        </div>
+      </aside>
+    </div>
+
+    <!--
+      章节详情：与角色详情同款居中大框（.detail-drawer），但章节没有三态、不可编辑，
+      所以左栏放分镜、右栏放角色站位，对照着读。出片入口在框头，不散在列表行上。
+    -->
+    <div v-if="openChapter" class="drawer-mask detail-mask" @click.self="close">
+      <aside class="drawer detail-drawer chapter-drawer">
+        <div class="drawer-head">
+          <div class="chapter-title">
+            <b>{{ openChapter.title }}</b>
+            <span class="badge doc-badge">只读</span>
+            <span class="muted small">· {{ openChapter.docs.length }} 份文档</span>
+          </div>
+          <div class="chapter-head-actions">
+            <!-- 出片入口：从本章分镜编译视频提示词并投产（S6 → S7） -->
+            <button
+              class="ghost"
+              :disabled="!chapterHasStoryboard"
+              :title="
+                chapterHasStoryboard
+                  ? `从 ${openChapter.title} 分镜编译视频提示词并投产`
+                  : '本章没有分镜，无法出片'
+              "
+              @click="videoChapter = openChapter!.title"
+            >
+              出片
+            </button>
+            <button class="ghost" @click="close">关闭</button>
+          </div>
+        </div>
+        <p class="muted small path">
+          <span class="seg-dir">章节</span><span class="sep">/</span>
+          <span class="seg-dir">{{ openChapter.title }}</span><span class="sep">/</span>
+          <span class="seg-file">{{ openChapter.docs.map((d) => d.name).join(" · ") }}</span>
+        </p>
+        <p v-if="notice" class="notice">{{ notice }}</p>
+
+        <!-- 窄屏（< 980px）下两栏并排会挤成竖条，改用页签；宽屏始终并排对照 -->
+        <div class="chapter-tabs">
+          <button
+            class="tab"
+            :class="{ active: chapterTab === 'storyboard' }"
+            @click="chapterTab = 'storyboard'"
+          >
+            分镜
+          </button>
+          <button
+            class="tab"
+            :class="{ active: chapterTab === 'blocking' }"
+            @click="chapterTab = 'blocking'"
+          >
+            角色站位
+          </button>
+        </div>
+
+        <div class="detail-grid chapter-grid" :data-tab="chapterTab">
+          <section class="detail-col chapter-col">
+            <div class="editor-head">
+              <span>分镜（Markdown）</span>
+              <span class="actions-mini">
+                <button
+                  class="ghost"
+                  :disabled="!chapterBody('分镜.md')"
+                  @click="copy(chapterBody('分镜.md'), '分镜')"
+                >
+                  复制
+                </button>
+              </span>
+            </div>
+            <pre v-if="!chapterLoading" class="readonly chapter-doc">{{
+              chapterBody("分镜.md") || "本章没有《分镜.md》。"
+            }}</pre>
+            <p v-else class="muted small">读取中…</p>
+          </section>
+
+          <section class="detail-col chapter-col">
+            <div class="editor-head">
+              <span>角色站位（Markdown）</span>
+              <span class="actions-mini">
+                <button
+                  class="ghost"
+                  :disabled="!chapterBody('角色站位.md')"
+                  @click="copy(chapterBody('角色站位.md'), '角色站位')"
+                >
+                  复制
+                </button>
+              </span>
+            </div>
+            <pre v-if="!chapterLoading" class="readonly chapter-doc">{{
+              chapterBody("角色站位.md") || "本章没有《角色站位.md》。"
+            }}</pre>
+            <p v-else class="muted small">读取中…</p>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 视频提示词 + 投产：按章打开，逐条 MOTION/GROUP 预览→确认→出片 -->
+    <VideoPromptPanel
+      v-if="videoChapter"
+      :novel="selectedNovel"
+      :chapter="videoChapter"
+      @close="videoChapter = ''"
+      @notify="notice = $event"
+    />
 
     <!-- 图生图迭代：以已出图为参考，追加描述融合进正文后重出 -->
     <RefineDrawer
@@ -764,8 +1295,6 @@ select {
 .entry-file {
   font-size: 12px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.entry-meta { display: inline-flex; align-items: center; gap: 8px; flex: none; }
-.entry-meta .mono { margin: 0; }
 .tree-total { margin: 16px 0 0; }
 .tree-total code { background: var(--bg-inset); border-radius: 4px; padding: 1px 5px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--fg-muted); margin: 6px 0 0; }
@@ -787,8 +1316,15 @@ button {
 }
 button:disabled { opacity: 0.45; cursor: default; }
 button.ghost { background: var(--bg); color: var(--accent); border: 1px solid var(--accent-border); }
+/*
+ * 必须 `fixed` 而不是 `absolute`：资产库页高度随内容增长（`.wrap.library-mode`
+ * 是 `height: auto`），而 `.library` / `.wrap` 都没有定位，`absolute` 的包含块
+ * 就退化成初始包含块（文档顶部）。用户滚到下面的章节再点「分镜.md」时，
+ * 抽屉渲染在文档顶部、标题栏已在视口之外，看起来像"详情被固定在上面"。
+ * `fixed` 让它始终相对视口铺满，滚动位置不影响。
+ */
 .drawer-mask {
-  position: absolute; inset: 0; background: var(--mask);
+  position: fixed; inset: 0; background: var(--mask);
   display: flex; justify-content: flex-end; z-index: 20;
 }
 .drawer {
@@ -856,7 +1392,7 @@ button.ghost { background: var(--bg); color: var(--accent); border: 1px solid va
 .inline-preview .drawer-actions { margin-top: 12px; }
 
 /* ---- 出图：缩略图 / 版本条 / 确认抽屉 ---- */
-.entry-row { display: flex; align-items: center; gap: 8px; }
+.entry-row { display: flex; align-items: center; gap: 6px; }
 .entry-row .entry-btn { flex: 1 1 auto; min-width: 0; }
 .thumb {
   flex: none; width: 46px; height: 46px; padding: 0; border-radius: 8px;
@@ -868,6 +1404,168 @@ button.ghost { background: var(--bg); color: var(--accent); border: 1px solid va
 .thumb-badge {
   position: absolute; right: 1px; bottom: 1px; font-size: 9px; line-height: 1;
   padding: 2px 3px; border-radius: 4px; background: var(--accent); color: var(--accent-contrast);
+}
+/* ---- 行内高危动作：删除 ---- */
+/*
+ * 默认 opacity: 0（不可见但仍占位、仍可 Tab 聚焦），行 hover 或键盘聚焦时才浮现。
+ * 高危操作不该常驻抢注意力：20 行 × 一个红块会让列表变成警告墙，用户找目标行
+ * 的成本反而更高。灰色起步、hover 才转警示色——「不容易误触」比「一眼看见」更重要。
+ */
+.row-action {
+  flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0;
+  border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--fg-muted);
+  opacity: 0; cursor: pointer;
+  transition: opacity 0.12s, color 0.12s, background 0.12s, border-color 0.12s;
+}
+.entry-row:hover .row-action,
+.row-action:focus-visible {
+  opacity: 1;
+}
+/* 键盘用户 tab 到它时必须可见，否则等于隐形按钮 */
+.row-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.row-action.del:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+/* 触摸设备没有 hover：常驻显示，但仍保持灰色低对比，只在按下时才转警示色 */
+@media (hover: none) {
+  .row-action { opacity: 1; }
+}
+/* ---- 回收站 ---- */
+/*
+ * 入口常驻：即使回收站为空也显示。只在有内容时出现的入口，用户永远学不会
+ * 这个功能存在——他就是这么反馈「根本没看到回收站」的。
+ */
+button.ghost.trash-entry.active { border-color: var(--accent); color: var(--accent); }
+
+.trash-mask { z-index: 30; }
+.trash-drawer { width: min(880px, 94vw); height: min(80vh, 760px); display: flex; flex-direction: column; }
+.trash-drawer .drawer-head { flex: none; }
+.trash-tip {
+  flex: none; margin: 0 0 10px; line-height: 1.6;
+  background: var(--bg-inset); border-radius: 8px; padding: 9px 11px;
+}
+.trash-list { flex: 1 1 auto; overflow-y: auto; list-style: none; margin: 0; padding: 0; }
+.trash-item {
+  display: flex; align-items: center; gap: 12px;
+  padding: 11px 2px; border-bottom: 1px solid var(--border);
+}
+.trash-item:last-child { border-bottom: none; }
+.trash-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.trash-label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.trash-kind {
+  flex: none; font-size: 11px; border-radius: 999px; padding: 1px 7px;
+  background: var(--tag-bg); color: var(--fg-secondary);
+}
+.trash-kind.novel { background: var(--accent-soft); color: var(--accent); }
+.trash-meta { font-size: 11.5px; color: var(--fg-muted); }
+/* 面板头把按钮推到右侧 */
+.trash-drawer .head-spacer { flex: 1 1 auto; }
+.trash-actions { flex: none; display: flex; gap: 6px; }
+/*
+ * 「彻底删除」用红字但不要实心红块：它比「恢复」危险，但不该在列表里
+ * 一直喊。红色文字 + hover 才转红底，既能区分又不喧宾夺主。
+ */
+button.ghost.danger-ghost { color: var(--danger); }
+button.ghost.danger-ghost:hover:not(:disabled) {
+  border-color: var(--danger-border); background: var(--danger-soft);
+}
+
+/* 彻底删除确认：视觉上要比普通删除更「重」——用户必须意识到这一步不可逆 */
+.purge-mask { z-index: 100; }
+.purge-card { width: min(440px, 92vw); border: 1px solid var(--danger-border); }
+.purge-head { display: flex; align-items: center; gap: 8px; color: var(--danger); }
+.purge-icon { font-size: 16px; }
+.purge-warn {
+  font-size: 12.5px; line-height: 1.7; margin: 0 0 14px;
+  background: var(--danger-soft); color: var(--danger-soft-fg);
+  border-radius: 8px; padding: 10px 12px;
+}
+.purge-warn strong { font-weight: 600; }
+
+/* 磁盘路径用等宽字：用户要照着它去 Finder 里找，字符必须可分辨 */
+.trash-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px; color: var(--fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* ---- 删除：两级确认框 ---- */
+/* 视频提示词行没有缩略图，只放一个文字入口；尺寸对齐缩略图列，避免行高跳动 */
+/*
+ * 顶栏「删除本小说」：整本删除是单次动作，不能像行内图标那样藏起来（没有行可 hover），
+ * 但也不该用红框常驻——那是页面上唯一的高危按钮，红框会一直吸走注意力。
+ * 中性灰起步、hover 才转警示色：既找得到，又不喧宾夺主。
+ */
+button.ghost.danger { color: var(--fg-secondary); }
+button.ghost.danger:hover:not(:disabled) {
+  color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft);
+}
+.trash-hint { opacity: 0.75; }
+
+.confirm-mask { z-index: 95; justify-content: center; align-items: center; }
+.confirm-card {
+  width: min(460px, 92vw); box-sizing: border-box;
+  background: var(--bg); border-radius: 14px; padding: 20px 22px;
+  box-shadow: var(--drawer-shadow);
+}
+.confirm-head { font-size: 15px; margin-bottom: 10px; }
+.confirm-detail {
+  font-size: 12.5px; line-height: 1.7; color: var(--fg-secondary);
+  background: var(--bg-inset); border-radius: 8px; padding: 10px 12px; margin: 0 0 10px;
+}
+.confirm-note { font-size: 12px; line-height: 1.65; color: var(--fg-muted); margin: 0 0 14px; }
+.confirm-note code { font-size: 11.5px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
+button.danger-solid {
+  background: var(--danger, #d9534f); color: #fff;
+}
+
+/* ---- 章节详情弹框：与角色详情同款居中大框，分镜 / 站位左右对照 ---- */
+.chapter-drawer { width: min(1240px, 96vw); }
+.chapter-title { display: flex; align-items: center; gap: 8px; }
+.chapter-head-actions { display: flex; gap: 8px; }
+/*
+ * 两栏各自滚动，不共用一条滚动条：分镜往往十几屏，站位只有几屏，
+ * 合成一条滚动条时右栏会跟着左栏一起滚走，对照就没意义了。
+ */
+.chapter-grid { margin-top: 10px; align-items: start; }
+.chapter-col { display: flex; flex-direction: column; min-height: 0; }
+.chapter-col .chapter-doc {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+  margin: 0;
+}
+/* 弹框高度固定，两栏各自撑满，超出部分各自滚 */
+.chapter-drawer { display: flex; flex-direction: column; }
+.chapter-drawer .chapter-grid { flex: 1 1 auto; min-height: 0; }
+.chapter-drawer .chapter-col { max-height: 100%; }
+/* 窄屏：两栏并排会挤成竖条，退化成页签；宽屏页签不出现 */
+.chapter-tabs { display: none; }
+@media (max-width: 980px) {
+  .chapter-tabs {
+    display: flex; gap: 6px; margin: 12px 0 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .chapter-tabs .tab {
+    background: transparent; color: var(--fg-secondary);
+    border-radius: 8px 8px 0 0; padding: 7px 14px; font-size: 13px;
+    border-bottom: 2px solid transparent;
+  }
+  .chapter-tabs .tab.active {
+    color: var(--accent); border-bottom-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .chapter-grid { grid-template-columns: minmax(0, 1fr); }
+  .chapter-grid[data-tab="storyboard"] .chapter-col:nth-child(2),
+  .chapter-grid[data-tab="blocking"] .chapter-col:nth-child(1) {
+    display: none;
+  }
 }
 .block-box {
   background: var(--danger-soft); border-radius: 10px; padding: 11px 13px; margin: 10px 0;

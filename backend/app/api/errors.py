@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 
 from ..knowledge.skills import UnknownSkillError
+from ..media.contract import MediaError
 
 
 def _respond(
@@ -48,6 +49,30 @@ async def _bad_argument(request: Request, exc: ValueError) -> JSONResponse:
     return _respond(request, 400, exc)
 
 
+#: `MediaError` 的分类 → HTTP 状态码。厂商/配置/参数问题都不是服务端故障，
+#: 一律 4xx；只有真正没归类的兜底才 500。
+_MEDIA_STATUS = {
+    "invalid_request": 400,
+    "auth": 401,
+    "content_policy": 400,
+    "quota": 429,
+    "rate_limit": 429,
+    "timeout": 504,
+    "network": 502,
+    "provider_error": 502,
+}
+
+
+async def _media_error(request: Request, exc: MediaError) -> JSONResponse:
+    """出图/出片的 `MediaError` 走 4xx/5xx 分明，不要被兜底成 500（P-6）。
+
+    典型场景：`MEDIA_ALLOW_PAID=false` 却配了真实 provider，这是**配置/请求**问题，
+    前端要能按 400 展示"未开启付费"，而不是看到"服务端处理失败"以为后端挂了。
+    """
+    status = exc.http_status or _MEDIA_STATUS.get(exc.category, 502)
+    return _respond(request, status, exc)
+
+
 async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
     """兜底：LLM / 解析 / 校验异常统一 500，不向前端透堆栈。"""
     return _respond(request, 500, exc, detail=f"服务端处理失败：{exc}")
@@ -56,5 +81,7 @@ async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
 def register_error_handlers(app: FastAPI) -> None:
     """按「具体 → 宽泛」注册；Starlette 按 MRO 就近匹配，UnknownSkillError 先命中。"""
     app.add_exception_handler(UnknownSkillError, _bad_skill)
+    # `MediaError` 继承 RuntimeError（不是 ValueError），不显式注册就会落到兜底 500。
+    app.add_exception_handler(MediaError, _media_error)
     app.add_exception_handler(ValueError, _bad_argument)
     app.add_exception_handler(Exception, _unhandled)

@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -89,7 +90,11 @@ class MediaRequest(BaseModel):
     ratio: str = Field(default="", description="画幅比例，如 16:9；由 provider 决定怎么落地")
     seed: int | None = None
     n: int = Field(default=1, ge=1)
-    duration: float | None = Field(default=None, description="视频/音频时长（秒）")
+    duration: int | None = Field(
+        default=None,
+        ge=1,
+        description="视频/音频时长（整秒）；M9-FR9 规定整数存储，禁浮点",
+    )
     extra: dict[str, Any] = Field(
         default_factory=dict, description="provider 专属透传参数；业务层不解读"
     )
@@ -105,7 +110,9 @@ class Capabilities(BaseModel):
     ref_roles: frozenset[RefRole] = frozenset()
     max_refs: int = 0
     max_n: int = 1
-    duration_range: tuple[float, float] | None = None
+    duration_range: tuple[int, int] | None = Field(
+        default=None, description="视频时长上下限（整秒），由 provider 自报"
+    )
     async_submit: bool = Field(default=False, description="是否先返回任务号再轮询")
     supports_seed: bool = False
     billing_unit: Literal["image", "second", "call"] = "image"
@@ -134,7 +141,7 @@ class Capabilities(BaseModel):
         if request.duration is not None and self.duration_range is not None:
             low, high = self.duration_range
             if not low <= request.duration <= high:
-                issues.append(f"时长需在 {low:g}–{high:g} 秒之间")
+                issues.append(f"时长需在 {low}–{high} 秒之间（整秒）")
         return issues
 
     def _size_ok(self, size: str) -> bool:
@@ -214,8 +221,39 @@ class MediaError(RuntimeError):
         }
 
 
+@dataclass(slots=True)
+class PollState:
+    """一次 `poll` 的结果：远端还在跑，还是已出片 / 已失败。
+
+    `done=True` 时 `result` 必非空（产物已下载到 `out_dir`）；`done=False` 时只有进度描述。
+    这个形状让业务层能"单次查询 + 自己决定间隔"，而不是把 while 循环塞进 provider。
+
+    用 dataclass 而不是 pydantic：它要携带 `MediaError` 异常对象（不是数据），
+    而且只是 provider ↔ 业务层之间的进程内值对象，不落盘、不上线、不需要序列化。
+    """
+
+    done: bool = False
+    state: str = "polling"
+    progress: int = 0
+    result: MediaResult | None = None
+    error: MediaError | None = None
+
+
 class MediaProvider(Protocol):
-    """媒体生成端口。实现只允许出现在 `app/media/providers/` 下。"""
+    """媒体生成端口。实现只允许出现在 `app/media/providers/` 下。
+
+    ## 为什么同时有 `generate` 和 `submit`/`poll`
+
+    `generate` 是**同步**语义：内部把活干完再返回（图片适用，几秒到几十秒）。
+    `submit` + `poll` 是**异步**语义：`submit` 只拿远端任务号立刻返回，`poll` 单次查询。
+    视频动辄数分钟，若沿用同步 `generate` 的 while 轮询，整条 SSE 会阻塞到超时
+    （PRD 5.4 / P0-3）。两个语义并存是刻意的：
+
+    - 同步 provider 只实现 `generate`，`submit`/`poll` 有默认降级实现；
+    - 异步 provider 实现 `submit`/`poll`，业务层用统一循环驱动，SSE 每轮 yield 一次进度。
+
+    业务层**只认 `async_submit` 能力位**，不认具体是哪家。
+    """
 
     name: str
     model: str
@@ -231,6 +269,20 @@ class MediaProvider(Protocol):
         self, provider_job_id: str, request: MediaRequest, *, out_dir: Path
     ) -> MediaResult:
         """只查询下载既有远端任务，**严禁重新提交**（不重复计费）。"""
+        ...
+
+
+class AsyncMediaProvider(MediaProvider, Protocol):
+    """异步视频端口：`submit` 立即返回远端任务号，`poll` 单次查询。"""
+
+    def submit(self, request: MediaRequest, *, out_dir: Path) -> str:
+        """只提交，立即返回 provider_job_id；不下载、不阻塞。"""
+        ...
+
+    def poll(
+        self, provider_job_id: str, request: MediaRequest, *, out_dir: Path
+    ) -> PollState:
+        """单次查询。`done=True` 时产物已落到 `out_dir`。**不得重新提交**。"""
         ...
 
 

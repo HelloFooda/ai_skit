@@ -1,5 +1,6 @@
 """多章编排接口回归：两字段请求、按章响应、非法输入 400。"""
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -16,10 +17,16 @@ class NovelApiTests(unittest.TestCase):
         # 本机 .env 里有真实密钥，接口测试必须强制 mock，避免跑单测打真实模型
         self._mock = patch.object(settings, "mock", True)
         self._key = patch.object(settings, "api_key", "")
+        # 归档是生成后的副作用：重定向到临时目录，别让单测污染仓库 assets/
+        self._root_dir = tempfile.TemporaryDirectory()
+        self._root = patch.object(settings, "asset_root", self._root_dir.name)
         self._mock.start()
         self._key.start()
+        self._root.start()
         self.addCleanup(self._mock.stop)
         self.addCleanup(self._key.stop)
+        self.addCleanup(self._root.stop)
+        self.addCleanup(self._root_dir.cleanup)
         self.client = TestClient(app)
 
     def test_generate_novel_returns_per_chapter_packages(self):

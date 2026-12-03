@@ -35,7 +35,10 @@ short-drama-storyboard: [storyboard, blocking]
 # short-drama-image-prompts: [characters, props, scenes]
 
 # 视频提示词（S6）：分镜转可复制的视频提示词
-# short-drama-video-prompts: [media]
+# 已启用：M8 的编译层按点名装载这个技能（`build_skill_section(("media",), [...])`），
+# 所以绑不绑都不影响 S6 本身；绑上是为了让「S6 属于 media 类」这件事在表里有据可查。
+# 它不会波及前两段：`_ASSET_KEYS` / `_VISUAL_KEYS` 都不含 media，自动匹配装不到它。
+short-drama-video-prompts: [media]
 
 # 提交出片（S7）：批量跑图跑视频
 # short-drama-produce: [media]

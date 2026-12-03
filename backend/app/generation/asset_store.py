@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,6 +51,7 @@ from ..core.schemas import (
     AssetManifest,
     ChapterDoc,
     ChapterEntry,
+    MediaImageRecord,
     NovelAssetSummary,
     PromptDetail,
     PromptEntry,
@@ -57,6 +59,13 @@ from ..core.schemas import (
 
 MANIFEST_NAME = "_manifest.json"
 GENERATED_SUFFIX = ".generated"
+#: 回收站目录（在 asset_root 根、跨小说一份）。删除一律移到这里而不是直接抹掉：
+#: AGENTS.md 的纪律是「可归档、不可静默清理」，删除是最容易误操作的动作，
+#: 必须留一条从磁盘找回的路。用户确认无用后可自行清空该目录。
+TRASH_DIR = "_trash"
+#: 回收站目录名里的分隔符。用 `~` 而不是 `-`：小说名/条目名本身常带 `-`，
+#: 用 `-` 分隔会让反解出来的标签串成 `冒姓琅琊-冒姓琅琊` 这种没法读的样子。
+TRASH_SEP = "~"
 # 三类资产的固定分类目录名（同时也是 API category 的中文展示名）。
 # 章节目录名「章节」同属保留名，由 archive.py 直接使用。
 CATEGORY_DIRS: dict[str, str] = {"character": "角色", "scene": "场景", "prop": "道具"}
@@ -373,3 +382,388 @@ def regenerate_prompt(root: str | Path | None, prompt_id: str) -> PromptDetail:
     entry.updated_at = utc_now()
     save_manifest(root, novel, manifest)
     return PromptDetail(**entry.model_dump(), body=body, generated_body="")
+
+
+# ------------------------------------------------------------------ 删除（移入回收站）
+
+def trash_dir(root: str | Path | None = None) -> Path:
+    """回收站根目录：`<asset_root>/_trash/`。按需创建。"""
+    path = resolve_root(root) / TRASH_DIR
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _trash_manifest(
+    target: Path, manifest: AssetManifest, *, entries: list[str], images: list[str]
+) -> None:
+    """把被删条目在清单里的索引一并写进回收站。
+
+    ## 为什么必须存
+
+    删除会同步摘掉 `_manifest.json` 里的 `entries[]` / `images[]`。手工把目录从
+    回收站挪回去之后，磁盘上有文件、清单里却没有条目——资产库树上不显示，
+    接口按 id 也找不到。实测踩到过：恢复三个条目后清单只剩 18 条。
+    存一份 `_manifest.json` 快照，恢复时照着补索引即可。
+    """
+    payload = {
+        "deleted_entries": [e.model_dump() for e in manifest.entries if e.id in entries],
+        "deleted_images": [i.model_dump() for i in manifest.images if i.id in images],
+    }
+    _atomic_write(
+        target / "_deleted_manifest.json",
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+
+
+def _trash_move(source: Path, *, novel: str, label: str, root: str | Path | None = None) -> str:
+    """把 `source` 整体移进回收站，返回相对 `<asset_root>` 的落点路径。
+
+    - **同一文件系统用 `os.replace`**：原子、不留半截目录；跨设备时退化成
+      `shutil.move`（回收站与资产通常同盘，退路只是保险）。
+    - **落点带时间戳 + 原名**：同一天删两个同名条目也不会互相覆盖，
+      且人能一眼看出什么时候删的、删的是什么。
+    - **不删父目录**：删 `角色/王扬/` 后 `角色/` 必须还在，否则分类目录消失、
+      下次归档又要重建，且资产库会短暂读不到该分类。
+    """
+    if not source.exists():
+        raise AssetNotFound(f"要删除的目标不存在：{source}")
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    # 同一秒内删多个同名目标时加序号，避免撞名覆盖（回收站内部撞名就是真丢数据）
+    trash = trash_dir(root)
+    stem = f"{stamp}{TRASH_SEP}{_safe_name(novel, '未命名小说')}{TRASH_SEP}{label}"
+    target = trash / stem
+    seq = 2
+    while target.exists():
+        target = trash / f"{stem}{TRASH_SEP}{seq}"
+        seq += 1
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(source, target)
+    except OSError:
+        # 跨设备（回收站与资产不在同一分区）时 os.replace 会失败，退化成 move
+        shutil.move(str(source), str(target))
+    base = resolve_root(root)
+    try:
+        return target.relative_to(base).as_posix()
+    except ValueError:  # pragma: no cover - trash_dir 一定在 base 下
+        return str(target)
+
+
+def delete_prompt(root: str | Path | None, prompt_id: str) -> dict:
+    """删除单个资产条目：整个条目目录移入回收站，并从清单摘掉相关索引。
+
+    ## 删的是「条目」而不是「一份提示词」
+
+    `角色/王扬/` 下同时有 `王扬.md`（资产事实）、`王扬-图片提示词.md`（派生提示词）、
+    `图片/`（已出图）与 `.bak` 副本。只删提示词会留下没有归属的资产事实与孤儿图片，
+    资产库树上那行还在、点进去却没有正文——所以按**条目目录**整体删。
+
+    ## 清单必须同步摘索引
+
+    目录没了而 `entries[]` / `images[]` 还留着，会让列表显示幽灵条目、出图接口
+    按 `prompt_id` 找到不存在的路径。这里三处一起清：`entries`、`images`、
+    `videos`（视频挂章节，通常不涉及；但条目级删不碰章节，故只清前两类）。
+    """
+    novel, manifest, entry = _find_entry(root, prompt_id)
+    directory = (novel_dir(root, novel) / entry.path).parent.resolve()
+    # 越界兜底：条目目录必须是「小说目录/<分类>/<条目>」两层，不许是小说根或分类根
+    novel_root = novel_dir(root, novel).resolve()
+    if directory == novel_root or directory.parent == novel_root:
+        raise AssetNotFound(f"条目路径异常，拒绝删除：{entry.path}")
+    if not directory.is_relative_to(novel_root):
+        raise AssetNotFound(f"条目路径越界，拒绝删除：{entry.path}")
+
+    moved = _trash_move(
+        directory,
+        novel=novel,
+        label=f"prompt{TRASH_SEP}{entry.category}{TRASH_SEP}{entry.asset_name}",
+        root=root,
+    )
+    # 索引快照必须跟着进回收站，否则手工恢复目录后清单里查不到这条（见 _trash_manifest）
+    _trash_manifest(
+        resolve_root(root) / moved,
+        manifest,
+        entries=[prompt_id],
+        images=[i.id for i in manifest.images if i.prompt_id == prompt_id],
+    )
+
+    kept_entries = [e for e in manifest.entries if e.id != prompt_id]
+    kept_images = [i for i in manifest.images if i.prompt_id != prompt_id]
+    removed_images = len(manifest.images) - len(kept_images)
+    manifest.entries = kept_entries
+    manifest.images = kept_images
+    save_manifest(root, novel, manifest)
+    return {
+        "novel": novel,
+        "deleted": "prompt",
+        "asset_name": entry.asset_name,
+        "category": entry.category,
+        "removed_images": removed_images,
+        "trash_path": moved,
+    }
+
+
+def delete_novel(root: str | Path | None, novel: str) -> dict:
+    """删除整本小说：整个 `<asset_root>/<小说名>/` 移入回收站。
+
+    ## 连带清掉什么
+
+    小说目录里的**一切**：`角色/ 场景/ 道具/ 章节/`（创作文档）、`图片/ 视频/`
+    （媒体产物）、`_media/jobs/`（任务记录）、`_media/trace.jsonl`（资损告警流）、
+    `_manifest.json`（清单）。留着其中任何一部分都会变成无主孤儿，排查资损时
+    反而更难对账。
+
+    ## 刻意不动什么
+
+    `assets/_media_ledger.json` 是**跨小说共用的全局计费账本**，不是这本小说的资产。
+    删小说就抹掉它等于篡改历史花费记录——钱已经花出去了，账本必须留着。
+    """
+    directory = novel_dir(root, novel)
+    if not directory.is_dir():
+        raise AssetNotFound(f"小说不存在：{novel}")
+    # 回收站目录本身不能被当成小说删掉
+    if directory.name == TRASH_DIR:
+        raise AssetNotFound(f"拒绝删除回收站目录：{novel}")
+    manifest = load_manifest(root, novel)
+    stats = {
+        "entries": len(manifest.entries),
+        "images": len(manifest.images),
+        "videos": len(manifest.videos),
+        "video_prompts": len(manifest.video_prompts),
+        "chapters": _count_chapters(root, novel),
+    }
+    moved = _trash_move(directory, novel=novel, label=f"novel{TRASH_SEP}{novel}", root=root)
+    # 小说目录自带 `_manifest.json`，整目录搬走时清单跟着走，无需额外快照。
+    return {
+        "novel": novel,
+        "deleted": "novel",
+        "trash_path": moved,
+        **stats,
+    }
+
+
+def list_trash(root: str | Path | None = None) -> list[dict]:
+    """列出回收站内容：删了什么、什么时候删的、里面还有多少东西。
+
+    ## 为什么带 `kind` / `files` / `restorable`
+
+    只回一个目录名的话，前端只能显示 `20261203-122104-冒姓琅琊-冒姓琅琊` 这种
+    原始串——用户看不出删的是整本小说还是某个角色，也不知道能不能恢复。
+    这里把目录名反解成结构化字段，并数一下里面剩多少文件。
+    """
+    root_path = resolve_root(root)
+    base = root_path / TRASH_DIR
+    if not base.is_dir():
+        return []
+    items: list[dict] = []
+    for child in sorted(base.iterdir(), reverse=True):
+        if not child.is_dir():
+            continue
+        # 目录名形如 `20261203-192800~冒姓琅琊~novel~冒姓琅琊`
+        # 或 `20261203-192800~冒姓琅琊~prompt~character~王扬`（含可选 `~2` 去重序号）
+        stamp, _, rest = child.name.partition(TRASH_SEP)
+        if TRASH_SEP not in child.name:
+            # 兼容旧命名 `20261203-122104-小说名-小说名`：分隔符是 `-`，无法反解
+            # 出 novel/kind。只给能确定的（时间戳 + 文件数），kind 留 unknown，
+            # 恢复靠 `_manifest.json` 是否存在判断。
+            legacy = child.name
+            m = re.match(r"^(\d{8}-\d{6})-(.+)$", legacy)
+            stamp = m.group(1) if m else legacy
+            rest = m.group(2) if m else legacy
+            parts = []
+        else:
+            parts = rest.split(TRASH_SEP) if rest else []
+        kind = parts[1] if len(parts) > 1 and parts[1] in ("novel", "prompt") else ""
+        novel = parts[0] if parts else ""
+        if kind == "novel":
+            label = novel
+        elif kind == "prompt":
+            raw_cat = parts[2] if len(parts) > 2 else ""
+            name = parts[3] if len(parts) > 3 else ""
+            category = CATEGORY_DIRS.get(raw_cat, raw_cat)
+            label = f"{name}（{category}）" if category else name
+        else:
+            label = rest or child.name
+        # 数文件：让人知道这一格里有东西，不是空壳
+        files = sum(1 for p in child.rglob("*") if p.is_file())
+        items.append(
+            {
+                "name": child.name,
+                "path": child.relative_to(root_path).as_posix(),
+                "deleted_at": stamp,
+                "label": label or child.name,
+                "kind": kind or "unknown",
+                "novel": novel,
+                "category": CATEGORY_DIRS.get(parts[2], parts[2])
+                if kind == "prompt" and len(parts) > 2
+                else "",
+                "files": files,
+                # 有索引快照或整本小说（自带 _manifest.json）才能补回清单
+                "restorable": (child / MANIFEST_NAME).is_file()
+                or (child / "_deleted_manifest.json").is_file(),
+            }
+        )
+    return items
+
+
+def restore_trash(root: str | Path | None, name: str) -> dict:
+    """把回收站里的一格挪回原位，并照索引快照补回清单。
+
+    ## 为什么要按快照补索引
+
+    删除时会从 `_manifest.json` 摘掉 `entries[]` / `images[]`。只把目录挪回去，
+    磁盘上有文件、清单里却没有条目——资产库不显示、接口按 id 也找不到。
+    所以恢复 = **挪目录 + 补索引**，两步都做完才算真的回来了。
+
+    ## 为什么不覆盖已有条目
+
+    如果同名条目在删除后又被重新生成，清单里已经有同 id 的记录了。这时不能
+    直接 append（会出现两条同 id 的幽灵条目），按 id 去重、已存在就跳过。
+    """
+    root_path = resolve_root(root)
+    base = root_path / TRASH_DIR
+    # 只接受回收站里的直接子目录，挡掉 `../` 之类的越界尝试
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise AssetNotFound(f"回收站条目名非法：{name}")
+    source = (base / name).resolve()
+    if source.parent != base.resolve() or not source.is_dir():
+        raise AssetNotFound(f"回收站里没有这一项：{name}")
+
+    stamp, _, rest = name.partition(TRASH_SEP)
+    parts = rest.split(TRASH_SEP) if rest else []
+    novel = parts[0] if parts else ""
+    kind = parts[1] if len(parts) > 1 else ""
+    if not novel:
+        raise AssetNotFound(f"回收站条目名无法解析：{name}")
+
+    novel_root = novel_dir(root, novel)
+    if kind == "novel":
+        target = novel_root
+        if target.exists():
+            raise InvalidTransition(f"小说「{novel}」已经存在，不能恢复覆盖")
+    elif kind == "prompt":
+        if len(parts) < 4:
+            raise AssetNotFound(f"回收站条目名无法解析：{name}")
+        raw_cat = parts[2]
+        asset_name = parts[3]
+        folder = CATEGORY_DIRS.get(raw_cat, raw_cat)
+        target = novel_root / folder / _safe_name(asset_name, "未命名")
+        if target.exists():
+            raise InvalidTransition(f"「{asset_name}」已经存在，不能恢复覆盖")
+    else:
+        raise AssetNotFound(f"回收站条目类型未知：{name}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(source, target)
+    except OSError:
+        # 跨设备（回收站与资产不在同一分区）时 os.replace 会失败，退化成 move
+        shutil.move(str(source), str(target))
+
+    # 补索引：快照里记着被摘掉的 entries / images
+    restored_entries = 0
+    restored_images = 0
+    snapshot = target / "_deleted_manifest.json"
+    if snapshot.is_file():
+        try:
+            payload = json.loads(snapshot.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = {}
+        manifest = load_manifest(root, novel)
+        known = {e.id for e in manifest.entries}
+        for raw in payload.get("deleted_entries", []):
+            try:
+                entry = PromptEntry.model_validate(raw)
+            except ValueError:
+                continue
+            if entry.id in known:  # 已经重新生成过，跳过而不是造重复条目
+                continue
+            manifest.entries.append(entry)
+            known.add(entry.id)
+            restored_entries += 1
+        known_images = {i.id for i in manifest.images}
+        for raw in payload.get("deleted_images", []):
+            try:
+                image = MediaImageRecord.model_validate(raw)
+            except ValueError:
+                continue
+            if image.id in known_images:
+                continue
+            manifest.images.append(image)
+            known_images.add(image.id)
+            restored_images += 1
+        save_manifest(root, novel, manifest)
+        # 快照已消费，删掉避免下次误用
+        snapshot.unlink()
+
+    return {
+        "restored": kind,
+        "novel": novel,
+        "path": target.relative_to(root_path).as_posix(),
+        "entries": restored_entries,
+        "images": restored_images,
+        "deleted_at": stamp,
+    }
+
+
+def purge_trash(root: str | Path | None, name: str) -> dict:
+    """彻底删除回收站里的一格：真删盘，不可恢复。
+
+    ## 为什么要单独一个函数而不是给 `restore_trash` 加参数
+
+    「恢复」和「抹掉」是两个方向相反、代价完全不同的动作，混在一个函数里靠布尔
+    开关切换，读代码的人很容易看错默认值。分成两个函数，调用点必须显式选一个。
+
+    ## 为什么必须能删
+
+    回收站只进不出的话，删错了能找回，但删对了也永远清不掉——磁盘只涨不落，
+    而且用户没法处理「确认没用的东西」。回收站要能当垃圾站用，就得有清运。
+
+    ## 安全边界
+
+    - 只接受 `_trash/` 的直接子目录，`../`、`/` 一律拒绝
+    - 必须真是目录，不删文件（回收站里只有目录）
+    - 不碰 `_trash/` 本身（那是容器，不是内容）
+    """
+    root_path = resolve_root(root)
+    base = root_path / TRASH_DIR
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise AssetNotFound(f"回收站条目名非法：{name}")
+    target = (base / name).resolve()
+    if target.parent != base.resolve():
+        raise AssetNotFound(f"回收站条目名非法：{name}")
+    if not target.is_dir():
+        raise AssetNotFound(f"回收站里没有这一项：{name}")
+
+    # 先数一遍再删：回告要告诉用户「抹掉了多少东西」，事后就没法数了
+    files = sum(1 for p in target.rglob("*") if p.is_file())
+    stamp, _, rest = name.partition(TRASH_SEP)
+    parts = rest.split(TRASH_SEP) if rest else []
+    novel = parts[0] if parts else ""
+
+    shutil.rmtree(target)
+
+    return {
+        "purged": 1,
+        "name": name,
+        "novel": novel,
+        "files": files,
+        "deleted_at": stamp,
+    }
+
+
+def purge_all_trash(root: str | Path | None = None) -> dict:
+    """清空整个回收站：一次抹掉所有格子。
+
+    同样真删盘。前端必须做二次确认（列出总项数与总文件数）——这是全项目
+    唯一一个「一按下去很多东西永久消失」的入口。
+    """
+    root_path = resolve_root(root)
+    base = root_path / TRASH_DIR
+    if not base.is_dir():
+        return {"purged": 0, "files": 0}
+    items = [d for d in base.iterdir() if d.is_dir()]
+    files = sum(1 for d in items for p in d.rglob("*") if p.is_file())
+    for d in items:
+        shutil.rmtree(d, ignore_errors=True)
+    return {"purged": len(items), "files": files}

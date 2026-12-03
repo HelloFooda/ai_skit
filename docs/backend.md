@@ -18,7 +18,7 @@ uv run python -V       # Python 3.12.16，别直接敲 python3
 
 ```bash
 uv run uvicorn app.main:app --reload --port 8001
-uv run python -m unittest discover -s tests                 # 全量单测，124 个
+uv run python -m unittest discover -s tests                 # 全量单测，124 个；tests/ 已 gitignore，不入库
 uv run ruff check app tests                                # 门禁；ruff 已锁在 dev 组，不必再 uvx
 uv run python skills/short-drama/scripts/creator_markdown_check.py 剧集/EP001 --project-root .. --partial
 ```
@@ -92,6 +92,32 @@ MEDIA_DAILY_QUOTA=0
 MEDIA_ALLOW_PAID=false
 # 单张图预估成本，仅用于预览展示，不参与计费
 MEDIA_COST_PER_IMAGE=0
+
+# ---- 视频通道（S7 视频投产），同前缀 MEDIA_，与图片通道各自独立 ----
+# provider 名：fixture（离线占位片，默认）/ ark（火山方舟 Seedance）。
+# 注意：MEDIA_ALLOW_PAID 是两条通道共用的钱闸门，关着时视频也只会走 fixture。
+MEDIA_VIDEO_PROVIDER=fixture
+# 视频模型名或接入点 ID；只填 key 不填模型，本地预检直接拒
+MEDIA_VIDEO_MODEL=
+# 端点；留空由 provider 用自己的默认地址
+MEDIA_VIDEO_BASE_URL=
+# 视频 key；留空回退 ARK_API_KEY（与生图共用一把方舟 key）
+MEDIA_VIDEO_API_KEY=
+# 画幅 / 分辨率 / 是否要声音 / 水印——都作为一级参数提交，不拼进提示词正文
+MEDIA_VIDEO_RATIO=16:9
+MEDIA_VIDEO_RESOLUTION=720p
+MEDIA_VIDEO_GENERATE_AUDIO=true
+MEDIA_VIDEO_WATERMARK=false
+# 单条时长上下限（秒，闭区间）；换支持更长时长的模型时同步放大
+MEDIA_VIDEO_DURATION_RANGE=4,15
+# 每日可提交秒数，0 表示不限；只拦提交，不拦取回
+MEDIA_VIDEO_DAILY_QUOTA=0
+# 并发上限 / 单条轮询间隔 / 单条总超时（秒）
+MEDIA_VIDEO_MAX_CONCURRENT=1
+MEDIA_VIDEO_POLL_INTERVAL=30
+MEDIA_VIDEO_POLL_TIMEOUT=600
+# 每秒预估成本，仅用于预览展示
+MEDIA_COST_PER_SECOND=0
 ```
 
 - 未填 key：自动 mock，返回五类假数据，用于跑通前后端联调与演示。
@@ -117,6 +143,12 @@ MEDIA_COST_PER_IMAGE=0
 | PUT | `/api/assets/prompts/{id}` | 保存编辑：`{"body": "..."}`，结构校验 + 原子写，置 edited |
 | POST | `/api/assets/prompts/{id}/approve` | 定稿：edited → approved |
 | POST | `/api/assets/prompts/{id}/regenerate` | 采用 `.generated.md` 模板版本，回到 draft |
+| DELETE | `/api/assets/prompts/{id}` | 删条目：整个条目目录（资产事实+提示词+已出图）移入 `_trash/`，同步摘清单 `entries[]`/`images[]` |
+| DELETE | `/api/assets/novels/{novel}` | 删整本小说：目录整体移入 `_trash/`，连带图片/视频/任务记录/清单；全局额度账本不动 |
+| GET | `/api/assets/trash` | 回收站列表：`kind` / `label` / `files` / `restorable` / `deleted_at` / `path` |
+| POST | `/api/assets/trash/{name}/restore` | 从回收站恢复：挪回原位 + 照 `_deleted_manifest.json` 补回清单索引 |
+| DELETE | `/api/assets/trash/{name}` | 彻底删除回收站一项：**真删盘，不可恢复** |
+| DELETE | `/api/assets/trash` | 清空回收站：**真删盘，不可恢复** |
 | POST | `/api/media/preview` | 出图第一步：算账（不花钱）→ 返回指纹、确认码、阻塞项、额度、是否已有同参数成品 |
 | POST | `/api/media/generate` | 出图第三步：带确认码提交，SSE 逐张回推（`progress` → `media` → `done`） |
 | POST | `/api/media/collect` | 取回已提交的异步任务产物；**绝不重复提交**，所以不受额度限制 |
@@ -125,6 +157,16 @@ MEDIA_COST_PER_IMAGE=0
 | POST | `/api/media/images/{id}/select` | 切换当前选用版：同条目其它版本自动取消选用，旧图不删 |
 | GET | `/api/media/images/{id}/sidecar` | 读该版本的技术档案（指纹/模型/参数/seed/成本/耗时） |
 | GET | `/api/media/file?novel=&path=` | 读图片本体（`path` 相对小说目录，校验越界与图片后缀） |
+| POST | `/api/media/video/preview` | 视频投产第一步：校验 + 算时长/条数/预估费用 + 返回确认码；**必带 `novel` 与 `chapter`**（`MOTION-...` 是章内编号，跨章重号） |
+| POST | `/api/media/video/generate` | 视频第三步：带确认码提交，SSE 回推 `progress`（`phase`/`text`/`step`）→ `media` → `done`（`cached` 标记是否命中同指纹缓存） |
+| POST | `/api/media/video/retry` | 失败重跑：重新算预览与确认码，不直接复用旧码 |
+| POST | `/api/media/video/collect` | 按 `provider_job_id` 取既有远端结果，**不重复计费** |
+| GET | `/api/media/video/jobs?novel=` | 视频任务列表：状态、进度、远端状态、失败原因、资损告警 |
+| GET | `/api/media/video/audit?novel=` | 对账：任务记录与产出字节比对，报 `orphaned_provider_job` 等差异 |
+| GET | `/api/media/videos?novel=&entry_id=` | 某小说（或某条目）已出的全部版本 + 当前选用版 |
+| POST | `/api/media/videos/{video_id}/select` | 切换当前选用版：同条目其它版本自动取消，旧片不删 |
+| GET | `/api/media/videos/{video_id}/sidecar` | 读该版本技术档案（指纹/模型/参数/seed/成本/耗时/远端任务号） |
+| GET | `/api/media/video/file?novel=&path=` | 读视频本体（支持 Range，播放器可拖动；校验越界与 mp4/mov/webm 后缀） |
 
 请求体只需 `chapter`，其余可选：
 
@@ -207,6 +249,20 @@ MEDIA_COST_PER_IMAGE=0
 - **三态**：`draft → edited → approved`。归档时无条目建 draft、draft 覆盖并刷新 hash、edited/approved 跳过主文件且模板 hash 变化时写 `<名称>-图片提示词.generated.md` 对照副本。`PUT` 保存置 edited，`POST .../approve` 只允许 edited → approved，`POST .../regenerate` 用对照副本覆盖主文件并回 draft。
 - **路径安全**：novel 名与 id 经净化 + `resolve()` 越界校验，id 必须命中清单条目，拒绝读 `<asset_root>` 外或清单未登记的文件；非法请求走全局 ValueError → 400 映射。
 - **边界**：编辑只动正文，不改 id / category / asset_name；不回填资产 `prompt`（资产是事实源，提示词是派生物）；不做编辑历史与多人锁。前端「资产库」Tab 调这些接口实现查看 / 筛选 / 编辑 / 定稿 / 采用模板版本。
+
+**资产库：删除（两级，一律走回收站）**：`asset_store.delete_prompt` / `delete_novel` 是唯一不可逆的写操作，因此都不直接抹盘，而是整体移入 `assets/_trash/<YYYYMMDD-HHMMSS>-<小说>-<标签>/`。
+
+- **条目级删的是整个条目目录**，不是只删提示词文件：`角色/王扬/` 下有 `王扬.md`（资产事实）、`王扬-图片提示词.md`（派生）、`图片/`（已出图）、`.bak` 副本——只删提示词会留下没有归属的资产事实与孤儿图片，树上那行还在、点进去却没正文。删完同步摘 `_manifest.json` 的 `entries[]` 与 `images[]`（否则出现「按 id 找到不存在路径」的幽灵条目）。
+- **被摘掉的索引另存 `_deleted_manifest.json` 进回收站**：只挪目录、索引被删掉的话，手工恢复目录后磁盘有文件、清单里没有，资产库不显示、接口按 id 也找不到（实测踩到：恢复三个条目后清单只剩 18 条）。
+- **小说级连带清一切**：`角色/ 场景/ 道具/ 章节/`、`图片/ 视频/`、`_media/jobs/`、`_media/trace.jsonl`、`_manifest.json`。留着任何一部分都会变成无主孤儿，排查资损反而更难对账。
+- **刻意不动 `assets/_media_ledger.json`**：跨小说共用的全局计费账本，不是这本小说的资产。删小说就抹掉它等于篡改历史花费记录——钱已花出去，账本必须留着。
+- **撞名与原子性**：同一秒删同名目标自动加 `-2` 序号（回收站内部撞名就是真丢数据）；同盘用 `os.replace`（原子），跨盘退化成 `shutil.move`。删完不删父分类目录（`角色/` 必须还在，否则资产库会短暂读不到该分类）。
+- **恢复 = 挪目录 + 补索引**：`restore_trash` 把目录挪回原位后，读回收站里的 `_deleted_manifest.json`，把被摘掉的 `entries[]` / `images[]` 按 id 去重补回清单——只挪目录的话磁盘有文件、清单没条目，资产库不显示、接口按 id 也找不到（实测踩到：恢复三个条目后清单只剩 18 条）。同名条目已重新生成时抛 `InvalidTransition` 拒绝覆盖；快照消费后即删。
+- **回收站目录名用 `~` 分隔**（`<时间戳>~<小说>~<kind>~<标签>`）：小说名/条目名本身常带 `-`，用 `-` 会让反解出的标签串成 `冒姓琅琊-冒姓琅琊`。`list_trash` 兼容旧 `-` 命名（kind 退化为 `unknown`，时间戳仍能解析）。
+- **列表回结构化字段**：`kind`（novel/prompt）、`label`（可读，如「王扬（角色）」）、`files`（还剩多少文件）、`restorable`（有无索引快照）。只回目录名的话前端只能显示原始串，用户看不出删的是什么、也不知道能不能恢复。
+- **彻底删除 `purge_trash` / `purge_all_trash`**：真删盘、不可恢复。回收站只进不出就没法当垃圾站用——删错了能找回，删对了也永远清不掉，磁盘只涨不落。只接受 `_trash/` 直接子目录（`../`、`/` 拒绝），不删文件、不碰 `_trash/` 本身；**删前先数文件数**（事后没法数），回告报「抹掉多少」。返回 `purged` 统一为 int（单项为 1），前端不用判两种类型。
+- **两个方向相反的动作分两个函数**：`restore_trash` 与 `purge_trash` 不靠布尔开关切换——读代码的人很容易看错默认值，调用点必须显式选一个。
+- **`delete_novel("_trash")` 直接拒绝**，防回收站自我吞噬。
 
 **章节不进清单**：章节没有 `IMG-...` 编号、没有三态，所以不写进 `_manifest.json`。`asset_store.list_chapters` 直接读 `章节/<章节标题>/` 目录，返回标题目录名 + 其下 `.md` 文档（名称 / 相对路径 / 字节数 / mtime）；`read_document` 读任意归档 Markdown 供只读查看，`path` 同样经 `resolve()` 校验必须落在小说目录内且只接受 `.md`。前端把章节与提示词拼成同一棵树展示，章节行标「只读」、不提供编辑与定稿。小说列表的 `chapters` 计数也按磁盘统计。
 
@@ -305,6 +361,83 @@ grep -rn "volcengine\|doubao\|seedream\|minimax" backend/app/ | grep -v "app/med
 ```
 
 满足这条，就说明「换厂商只改 `.env` 的 `MEDIA_IMAGE_PROVIDER`」不是口号。新增厂商只需在 `providers/` 加一个文件、在 `registry.py` 注册，业务层零改动。
+
+## 视频通道（S7 视频投产，`app/media/video_*`）
+
+和出图通道共用同一套协议语义（preview → confirm → run）、同一把 `MEDIA_ALLOW_PAID` 闸门、同一份额度账本文件；真正的差别只有三条：**异步**（要跑几十秒到几分钟）、**按秒计费**、**落点在章节目录而不是条目目录**。
+
+### 端口：`submit` + `poll`，不是同步 `generate`
+
+图片 provider 的 `generate` 是「提交并等结果」，对单张图够用；视频若照搬，一次投产会把 SSE 连接占死十分钟以上，反向代理的 60–100 秒超时还会直接断流。所以 `contract.py` 给视频单开 `AsyncMediaProvider`：
+
+- `submit(request) -> provider_job_id`：只提交，立即返回；
+- `poll(provider_job_id, request) -> PollState`：单次查询，返回 `done` / `progress` / 远端自报 `state`，失败时把 `MediaError` 挂在 `PollState` 上；
+- `generate_stream` 负责循环 poll，每轮 `yield ("progress", …)` —— 阻塞点在业务层的循环里，不在 provider 调用里。
+
+### 三步协议与 SSE 事件
+
+| 步 | 接口 | 花钱 | 说明 |
+| --- | --- | --- | --- |
+| ① | `POST /api/media/video/preview` | 否 | 校验条目、算时长与预估费用、查额度、返回绑定指纹的确认码；同指纹已有成片则告知「会直接命中缓存」 |
+| ② | 前端把确认码原样回传 | 否 | 确认码里带指纹前 12 位，改了时长/画幅/模型即失效，必须重新预览 |
+| ③ | `POST /api/media/video/generate` | 是 | 核销确认码 → `submit` → 循环 `poll` → 下载 → 落盘 → 登记清单 |
+
+`progress` 事件的 `phase` 依次是 `submit` → `submitted` → `polling` → `saving`；命中缓存时直接在开头给 `phase=cache`，随后 `media` + `done{cached:true}`，**不提交、不计费**。远端不报进度时按已等时长估算，最多算到 90%，剩下 10% 留给下载与落盘。
+
+### 请求体：技术参数走一级字段，正文一个字不改
+
+正文逐字取自该 `MOTION` / `GROUP` 的 `### 可复制提示词` 引用块（M9-FR16），技术参数单独提交：
+
+```json
+{
+  "model": "doubao-seedance-2-0-mini-260615",
+  "content": [{"type": "text", "text": "<提示词正文，逐字>"}],
+  "duration": 4, "ratio": "16:9", "resolution": "720p",
+  "generate_audio": true, "watermark": false
+}
+```
+
+- **正文里不再拼「画面比例 16:9。」**——那是 1.0 时代只有弱校验参数时的退路；2.0 起 `ratio` / `resolution` / `generate_audio` / `watermark` 都是一级字段，拼进正文反而会污染提示词、且与 `prompt_impure` 机检口径冲突。
+- `request.extra` 只用于透传模型专属参数，白名单校验后合入，**不允许覆盖 `model` / `content`**。
+- 参考图仍按 `role` 拼进 `content`（`first_frame` / `last_frame` / `reference_image`），本地文件转 Base64 内联。
+
+### 落盘：为什么视频在章节目录而不是条目目录（B-14）
+
+图片挂条目目录，是因为 `IMG-...` 本身就是按资产划的（一个 `IMG-CHAR-001` 只属于一个角色）。视频不一样：`MOTION-...` 是逐镜产物，**一个镜头里同时出现多个角色/场景/道具**，塞进任何单个条目目录都是张冠李戴，放多份又成了多事实源。
+
+所以视频落在它的提示词旁边——章节目录下：
+
+```
+assets/<小说名>/章节/<章节>/
+├── 视频提示词.md
+└── 视频/
+    ├── MOTION-EP001-001-v1.mp4
+    ├── MOTION-EP001-001-v1.json   # sidecar：指纹/模型/参数/seed/成本/耗时/远端任务号
+    └── GROUP-EP001-01-v1.mp4
+```
+
+- **版本号只增不复用**（`next_video_version` 扫已有 `-vN` 取 max+1），换版不删旧片，人工可用 `/select` 切回；
+- **`manifest.videos[]` 只放索引**（路径/版本/时长/摘要/是否选用），完整技术档案在 sidecar；
+- 新出的版本自动成为当前选用版，同条目其它版本自动取消选用——**先定选用标记再写档案**，否则 sidecar 里的 `selected` 会永远停在 `false`，看档案的人会以为它不是当前版。
+
+### 额度与资损监控
+
+- **账本按模态分桶**：`assets/_media_ledger.json` 的 `days[date] = { image: {submitted, cost}, video: {seconds, cost, submitted} }`。图片按次、视频按秒，两个桶互不侵占。
+- **额度在预览与提交前各拦一次**（`check_video_quota(need=秒数)`）：只在提交时拦，用户会在预览里看到「可以出」然后提交被拒。
+- **四类告警写 `_media/trace.jsonl` 的 `event=video_alert`**：`duplicate_submit`（同指纹重复提交）、`zero_duration`（零/负时长）、`state_regression`（done 回跳 polling）、`reconcile_mismatch`（对账字节或任务号对不上）。单机工具不引外部告警通道，前端读 `/video/jobs` 标红。
+
+### 错误分类（provider 侧做，业务层只认 category）
+
+| 厂商返回 | category | retryable | 处理 |
+| --- | --- | --- | --- |
+| 401 / 403 | `auth` | 否 | 换 key；不核销确认码 |
+| 404 | `invalid_request` | 否 | 模型/接入点不存在（如模型已退役） |
+| 429 | `rate_limit` | 是 | 等配额恢复后重试 |
+| 400 | `content_policy` | 否 | 提示词触发内容审核，改文案（不是改代码） |
+| 5xx | `provider_error` | 是 | 稍后重试或 `collect` 取回 |
+| `ModelNotOpen` | `invalid_request` | 否 | 文案直接写「去方舟控制台开通该模型」 |
+
+排障口诀：**httpx 直连抛的 `HTTPStatusError` 不在 openai SDK 的异常族里**，必须单独分支处理。否则异常会落到末尾兜底，状态码记成 `null`、响应体被整个丢掉，一个本可诊断的 404 就只剩一行脱敏 URL。
 
 ## 分层调用链
 
@@ -471,6 +604,8 @@ backend/
 │   ├── api/                 # HTTP 接口层
 │   │   ├── pipeline.py      # skills、generate-novel（+ /stream SSE 进度）、generate（+ extract-assets 别名）
 │   │   ├── assets.py        # 资产库读写：列小说/提示词/读单条/保存/定稿/重渲染
+│   │   ├── media.py         # 出图：preview / generate / collect / images 版本与 sidecar
+│   │   ├── media_video.py   # 视频投产：preview / generate / retry / collect / jobs / audit / 片库与文件
 │   │   └── errors.py        # 异常 → 状态码的唯一映射（400 / 500）
 │   ├── core/                # 核心层：配置与数据契约
 │   │   ├── config.py        # 配置（provider / base_url / api_key / model / 调用参数 / 日志 / skills_*）
@@ -485,16 +620,23 @@ backend/
 │   │   ├── graph.py         # LangGraph：split → generate（按章回环，内部进 agent）→ finalize；get_stream_writer 发进度；stream_novel_pipeline 流式入口
 │   │   ├── archive.py       # 资产归档：final → assets/<小说名>/ 目录树（Markdown、跨章去重、原子写、尊重三态）
 │   │   ├── image_prompts.py # S3 图片提示词：资产事实 + 固定版式模板 → IMG-...（纯函数、零 LLM）
+│   │   ├── video_prompts.py # S6 视频提示词：分镜 → MOTION/GROUP 编译 + 机检 + 落盘（纯函数 + 1 次 LLM 补动作）
 │   │   └── asset_store.py   # 资产库清单：_manifest.json 读写、稳定 id、三态迁移、路径安全
-│   ├── media/               # 出图层（S7 设定图）：端口 + provider + 任务层
-│   │   ├── contract.py      # MediaProvider 端口、请求/能力/结果契约、错误分类与脱敏
+│   ├── media/               # 出图层：端口 + provider + 任务层（图片 S7 设定图 / 视频 S7 投产）
+│   │   ├── contract.py      # MediaProvider 与 AsyncMediaProvider 端口、请求/能力/结果契约、错误分类与脱敏
 │   │   ├── settings.py      # MEDIA_* 配置（独立前缀，不认识具体厂商）
-│   │   ├── jobs.py          # 指纹、确认码、任务状态机、日额度账本（_media/）
+│   │   ├── jobs.py          # 图片任务：指纹、确认码、任务状态机（BaseMediaJob）、日额度账本（_media/）
 │   │   ├── store.py         # 图片落盘：图片/<条目>-vN.png + sidecar + manifest.images[]
-│   │   ├── service.py       # preview / generate_stream / collect 三步协议
+│   │   ├── service.py       # 出图三步协议：preview / generate_stream / collect
+│   │   ├── refine.py        # 图生图返修：以上一版为参考重新出图
+│   │   ├── video_jobs.py    # 视频任务：MediaVideoJob、指纹（含时长）、按秒额度、四类资损告警、audit
+│   │   ├── video_service.py # 视频三步协议 + 异步轮询循环 + 缓存命中 + collect / retry
+│   │   ├── video_store.py   # 视频落盘：章节/<章>/视频/<条目>-vN.mp4 + sidecar + manifest.videos[]
 │   │   └── providers/       # 唯一允许出现厂商名的地方
 │   │       ├── fixture.py   # 离线假图（标准库 zlib 画 PNG，零依赖）
-│   │       ├── ark_seedream.py # 真实：OpenAI 兼容端点 + 载荷编译 + 错误映射
+│   │       ├── fixture_video.py # 离线占位片（跑通投产协议与播放器，不花钱）
+│   │       ├── ark_seedream.py # 真实出图：OpenAI 兼容端点 + 载荷编译 + 错误映射
+│   │       ├── ark_seedance.py # 真实出视频：submit/poll + 一级技术参数 + 错误码解析
 │   │       └── registry.py  # 按名字装配；allow_paid=false 时拒绝真实厂商
 │   ├── observability/       # 可观测层：分级日志、用量提取与请求中间件
 │   │   ├── logging.py       # loguru 分级日志 + run_id ContextVar + LoggingCallback（脱敏落盘）
@@ -504,7 +646,7 @@ backend/
 │       └── skills.py        # 扫描 SKILL.md、PyYAML 解析 frontmatter、references 内联展开、预算控制
 ├── skills/              # 技能库（每个技能一个目录 + SKILL.md + references/）
 ├── skill-bindings.yaml  # 项目侧「技能 → 类别」绑定表
-├── tests/
+├── tests/               # 本机测试目录，已 gitignore 不入库
 │   ├── unit/            # 标准库 unittest 单测；prompt_baseline_v7.py 为迁移前提示词基线
 │   └── manual/          # 手工试跑脚本（真实调用等，需凭据/网络，不参与 discover）
 ├── pyproject.toml       # 运行依赖 + dev 组（ruff），uv 项目定义
@@ -523,6 +665,7 @@ uv run ruff check app tests                   # All checks passed
 ```
 
 - 仓库内没有密钥。`backend/.env` 是唯一配置文件，已被忽略且从未进入 git 历史；空 key 自动走 mock。
+- `backend/tests/`（测试用例）与 `docs/reviews/`（PRD 评审记录）属本机过程资产，仓库根 `.gitignore` 已排除，不入库。
 - `.idea/`、`.workbuddy/`、`frontend/node_modules/` 由仓库根 `.gitignore` 排除，不依赖本机全局配置。
 - 章节原文按不可信输入处理：与指令分隔、不进模板引擎、不改字。
 - 小说原文可能受版权约束；产物默认仅本地留存。本仓库暂未指定统一许可证；各技能包在 `SKILL.md` frontmatter 中各自声明 `license`。

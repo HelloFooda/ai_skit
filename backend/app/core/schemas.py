@@ -10,7 +10,7 @@
 跟分镜同一次调用产出；单独生成会写两遍且互相矛盾（见 llm.py 的分段说明）。
 """
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -439,8 +439,98 @@ class MediaImageRecord(BaseModel):
     created_at: str = Field(default="")
 
 
+class MediaVideoRecord(BaseModel):
+    """一条已落盘的视频。清单里只存索引，完整技术档案在同目录 `-vN.json`。
+
+    与 `MediaImageRecord` 的差别只有视频特有的三样：`duration`（秒，整数）、
+    `entry_id`（MOTION/GROUP）、`first_frame`/`last_frame`（参考槽位）。
+    """
+
+    id: str = Field(description="稳定 id：mv-<hash10>，由 entry_id + 版本派生")
+    entry_id: str = Field(description="MOTION-... 或 GROUP-...；一条任务 = 一个条目")
+    chapter: str = Field(default="", description="所属章节；章内编号跨章重号，定位必须靠它")
+    kind: Literal["MOTION", "GROUP"] = Field(default="MOTION")
+    prompt_id: str = Field(description="所属提示词条目 id（视频挂在条目目录的 视频/ 下）")
+    novel: str = Field(description="小说目录名")
+    category: str = Field(default="", description="character / scene / prop")
+    asset_name: str = Field(default="", description="条目名")
+    version: int = Field(default=1, ge=1, description="该条目的第几版；只增不减、不复用")
+    path: str = Field(description="相对小说目录的视频路径，如 角色/唐欣妍/视频/唐欣妍-v1.mp4")
+    sidecar: str = Field(default="", description="相对小说目录的技术档案路径")
+    mime: str = Field(default="video/mp4")
+    bytes: int = Field(default=0)
+    sha256: str = Field(default="")
+    duration: int = Field(default=0, ge=0, description="视频时长（整秒）；按秒计费的依据")
+    width: int | None = None
+    height: int | None = None
+    provider: str = Field(default="", description="产出厂商名，如 fixture")
+    model: str = Field(default="")
+    ratio: str = Field(default="")
+    seed: int | None = None
+    first_frame: str = Field(default="", description="起始帧槽位/图片 id；空表示无")
+    last_frame: str = Field(default="", description="结束帧槽位/图片 id；空表示无")
+    fingerprint: str = Field(default="", description="生成时指纹；提示词一改就不再匹配")
+    job_id: str = Field(default="")
+    provider_job_id: str = Field(default="", description="远端任务号，collect 靠它找回")
+    selected: bool = Field(default=False, description="是否为该条目的当前选用版本")
+    created_at: str = Field(default="")
+
+
+class MediaVideoJob(BaseModel):
+    """一条视频投产任务的持久记录（M9-FR2）。
+
+    与图片 `MediaJob` 共用 `BaseMediaJob` 的闸门字段（见 `media/jobs.py`），
+    这里只声明视频特有的业务字段。正文不进任务文件，只存 hash 与指纹。
+    """
+
+    job_id: str = Field(description="稳定 id：mv-<sha1(novel:chapter:entry_id)[:10]>")
+    novel: str
+    entry_id: str = Field(description="MOTION-... 或 GROUP-...；一条任务 = 一个条目")
+    chapter: str = Field(default="", description="所属章节；章内编号跨章重号，定位必须靠它")
+    kind: Literal["MOTION", "GROUP"] = Field(default="MOTION")
+    prompt_id: str = Field(default="", description="所属提示词条目 id，决定落盘目录")
+    title: str = Field(default="")
+    prompt_hash: str = Field(default="", description="提示词正文 sha256；正文本身不进任务文件")
+    fingerprint: str = Field(default="", description="正文+provider+model+时长+画幅+seed+参考素材")
+    provider: str = ""
+    model: str = ""
+    duration: int = Field(default=0, ge=0, description="视频时长（整秒）；M9-FR9 禁浮点")
+    ratio: str = Field(default="")
+    seed: int | None = None
+    refs: list[dict[str, Any]] = Field(
+        default_factory=list, description="参考素材（首帧/尾帧/参考图/参考音频）及其 sha256"
+    )
+    first_frame_id: str = Field(default="", description="起始帧图片 id（mi-...）；空表示无")
+    last_frame_id: str = Field(default="", description="结束帧图片 id；挂尾帧必同时挂首帧")
+    motion_id: str = Field(default="", description="单拍时的 MOTION-...")
+    group_id: str = Field(default="", description="合生时的 GROUP-...")
+    state: Literal[
+        "planned", "confirmed", "submitted", "polling", "done", "failed", "collected"
+    ] = "planned"
+    provider_job_id: str | None = Field(default=None, description="远端任务号，断线后靠它 collect")
+    output_dir: str = ""
+    videos: list[dict[str, Any]] = Field(default_factory=list, description="产物索引（同清单口径）")
+    progress: int = Field(default=0, ge=0, le=100, description="轮询进度 0–100")
+    remote_state: str = Field(default="", description="远端自报状态，仅用于展示与排查")
+    cost: float = Field(default=0.0, ge=0, description="本次实际成本（按秒计费时为秒数×单价）")
+    latency_ms: int = Field(default=0, ge=0)
+    error: dict[str, Any] | None = None
+    attempts: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+
+    @property
+    def confirmation(self) -> str:
+        return f"CONFIRM {self.job_id} {self.fingerprint[:12]}"
+
+    @property
+    def submitted(self) -> bool:
+        """确认码是否已核销：`planned`/`confirmed` 未核销，其余都算发出过。"""
+        return self.state not in {"planned", "confirmed"}
+
+
 class AssetManifest(BaseModel):
-    """一本小说的 `_manifest.json`：提示词条目清单 + 已出图索引。"""
+    """一本小说的 `_manifest.json`：提示词条目清单 + 已出图索引 + 视频提示词索引。"""
 
     novel: str = Field(description="小说名（净化后的目录名）")
     updated_at: str = Field(default="", description="清单最近更新时间（UTC ISO）")
@@ -448,6 +538,77 @@ class AssetManifest(BaseModel):
     images: list[MediaImageRecord] = Field(
         default_factory=list, description="已落盘设定图索引（正文与文件在 图片/ 下）"
     )
+    video_prompts: list["VideoPromptEntry"] = Field(
+        default_factory=list,
+        description="章节级《视频提示词.md》索引（M8/S6）；正文只在文件里，这里存路径与逐镜索引",
+    )
+    videos: list[MediaVideoRecord] = Field(
+        default_factory=list,
+        description="已落盘视频索引（M9/S7）；完整技术档案在 视频/<条目>-vN.json",
+    )
+
+
+class AssetDeleteResult(BaseModel):
+    """删除回告：删了什么、连带清了多少索引、落进回收站的哪一格。
+
+    删除一律走回收站（不直接抹盘），所以回告必须带 `trash_path`——用户想找回时
+    要能照着这个路径去磁盘上捞。见 `asset_store.TRASH_DIR`。
+    """
+
+    deleted: Literal["prompt", "novel"]
+    novel: str
+    trash_path: str = Field(description="相对 <asset_root> 的回收站落点，如 _trash/20261203-192800-…")
+    asset_name: str = Field(default="", description="条目级删除时的资产名")
+    category: str = Field(default="", description="条目级删除时的分类")
+    removed_images: int = Field(default=0, description="条目级删除时连带摘掉的出图索引数")
+    entries: int = Field(default=0, description="小说级删除时的条目数")
+    images: int = Field(default=0, description="小说级删除时的出图索引数")
+    videos: int = Field(default=0, description="小说级删除时的视频索引数")
+    video_prompts: int = Field(default=0, description="小说级删除时的视频提示词索引数")
+    chapters: int = Field(default=0, description="小说级删除时的章节数")
+
+
+class TrashItem(BaseModel):
+    """回收站里的一格：删了什么、何时删的、还剩多少文件、能不能恢复。
+
+    前端要能回答用户的三个问题：「我删的是什么？」「里面还有东西吗？」
+    「能找回来吗？」——所以这些字段都是必需的，不能只回一个目录名。
+    """
+
+    name: str = Field(description="回收站目录名，恢复接口按它寻址")
+    path: str = Field(description="相对 <asset_root> 的路径")
+    deleted_at: str = Field(default="", description="删除时间戳，形如 20261203-192800")
+    label: str = Field(default="", description="可读标签，如「王扬（角色）」或小说名")
+    kind: str = Field(default="unknown", description="novel / prompt / unknown")
+    novel: str = Field(default="", description="所属小说目录名")
+    category: str = Field(default="", description="条目级删除时的分类中文名")
+    files: int = Field(default=0, description="这一格里还有多少文件")
+    restorable: bool = Field(default=False, description="是否带索引快照（能补回清单）")
+
+
+class AssetRestoreResult(BaseModel):
+    """恢复回告：挪回了什么、补回多少索引。"""
+
+    restored: str = Field(description="novel / prompt")
+    novel: str = ""
+    path: str = Field(default="", description="恢复到的相对路径")
+    entries: int = Field(default=0, description="补回的清单条目数")
+    images: int = Field(default=0, description="补回的出图索引数")
+    deleted_at: str = ""
+
+
+class TrashPurgeResult(BaseModel):
+    """彻底删除回告：抹掉了什么、多少文件。
+
+    `purged` 是 int（清空回收站时的项数）或 bool（单项时为 True）——统一用 int 表达，
+    单项删除返回 1，避免前端要判两种类型。
+    """
+
+    purged: int = Field(default=0, description="抹掉的项数；单项删除为 1")
+    files: int = Field(default=0, description="抹掉的文件总数")
+    name: str = Field(default="", description="单项删除时的回收站目录名")
+    novel: str = Field(default="", description="所属小说")
+    deleted_at: str = Field(default="", description="原始删除时间戳")
 
 
 class NovelAssetSummary(BaseModel):
@@ -496,6 +657,198 @@ class PromptSaveRequest(BaseModel):
     """PUT /api/assets/prompts/{id} 的请求体。"""
 
     body: str = Field(max_length=20_000, description="编辑后的完整 Markdown 正文")
+
+
+# ---------------------------------------------------------------- 视频提示词（M8 / S6）
+
+#: 参考槽位「用途」十项固定词表（技能包 `SHT-25` / `VID-24`）；一图只选唯一主作用，
+#: 次要作用写进「控制」。词表是闭集：provider 侧要按它把槽位翻译成 first_frame /
+#: last_frame / reference_image，自由文案翻译不了。
+VideoRefPurpose = Literal[
+    "外貌", "主体", "造型状态", "空间布局", "构图", "尺度", "效果", "起始帧", "结束帧", "风格"
+]
+#: 生成方式只有两个精确值（`VID-03`），多一个字都不认。
+GenerateMode = Literal["图生视频", "文生视频"]
+
+
+class VideoRef(BaseModel):
+    """一个参考槽位：`REF-...`（真实图片）或 `PLAN-...`（外部自挂图计划）。
+
+    文档里的写法由 `to_markdown()` 给出，逐字对齐技能包：
+    `REF-<槽位>（顺序：<n>）· <路径>《<名称>》（用途：<用途>；控制：…；不得控制：…）`。
+    """
+
+    slot: str = Field(description="槽位 ID：REF-<CAT>-NNN / PLAN-<...>，只用大写字母数字与连字符")
+    kind: Literal["REF", "PLAN"] = Field(default="REF", description="REF=真实图片，PLAN=外部挂图计划")
+    order: int = Field(default=1, ge=1, description="同类参考项从 1 连续编号")
+    locator: str = Field(description="REF 填项目相对路径（.png/.jpg/.webp）；PLAN 填 IMG-... / SHOT-...")
+    name: str = Field(description="《…》里的名称，取资产名或镜头名")
+    purpose: VideoRefPurpose = Field(description="十项词表里选唯一主作用")
+    control: str = Field(default="", description="控制范围")
+    not_control: str = Field(default="", description="不得控制范围；与控制互不重叠")
+
+    def to_markdown(self) -> str:
+        return (
+            f"{self.slot}（顺序：{self.order}）· {self.locator}《{self.name}》"
+            f"（用途：{self.purpose}；控制：{self.control or '本镜主体外观'}；"
+            f"不得控制：{self.not_control or '本镜之外的其他镜头与动作'}）"
+        )
+
+
+class MotionPrompt(BaseModel):
+    """一条 `MOTION-...`：分镜的编译结果，字段顺序与技能包一致。
+
+    起点/终点/时长/台词/参考图沿用分镜定稿（`VID-01`）；本阶段只新增动态化展开
+    （动作因果、微表情、运镜、声音）与模型适配改写（`VID-21`）。
+    """
+
+    motion_id: str = Field(description="MOTION-<EP>-NNN，与对应 SHOT 的编号一一对应")
+    title: str = Field(description="条目标题名，取分镜镜头名")
+    shot_ref: str = Field(description="来源分镜 SHOT-...")
+    duration: int = Field(ge=1, le=15, description="本镜时长（整秒）；必须等于 SHOT 时长且落在 4–15s")
+    generate_mode: GenerateMode = Field(description="图生视频 / 文生视频")
+    refs: list[VideoRef] = Field(default_factory=list, description="输入参考图槽位，按顺序编号")
+    opening: str = Field(default="", description="开场画面：起点那一刻的人物/造型/场景/构图/光线")
+    start_frame: str = Field(default="", description="起始帧说明；未绑定写「无」")
+    action: str = Field(description="动作过程：动态化展开，台词不在此复述")
+    ending: str = Field(description="终点：沿用分镜终点状态，不反向改写")
+    prompt: str = Field(description="可复制提示词正文，不夹文件名/路径/规则号/流程备注")
+    dialogue: str = Field(default="", description="本镜台词，逐字取自剧本；仅用于对账，不进正文")
+
+    def refs_markdown(self) -> str:
+        if not self.refs:
+            return "无（文生视频）"
+        return "；".join(ref.to_markdown() for ref in self.refs)
+
+    def to_markdown(self) -> str:
+        return (
+            f"## {self.motion_id} · {self.title}\n\n"
+            f"- 分镜：{self.shot_ref}\n"
+            f"- 时长：{self.duration}s\n"
+            f"- 生成方式：{self.generate_mode}\n"
+            f"- 输入参考图：{self.refs_markdown()}\n"
+            f"- 开场画面：{self.opening or '无'}\n"
+            f"- 起始帧：{self.start_frame or '无'}\n"
+            f"- 台词：{self.dialogue.strip() or '无'}\n"
+            f"- 动作过程：{self.action}\n"
+            f"- 终点：{self.ending}\n\n"
+            "### 可复制提示词\n\n"
+            + "".join(f"> {line}\n" for line in self.prompt.splitlines())
+        )
+
+
+class GroupPrompt(BaseModel):
+    """一个 `GROUP-...` 合生分组：同场次相邻 MOTION 的打包视图（`VID-13`）。"""
+
+    group_id: str = Field(description="GROUP-<EP>-NN")
+    title: str = Field(description="组标题名")
+    members: list[str] = Field(description="成员 MOTION ID，按分镜顺序紧邻")
+    duration: int = Field(ge=1, le=15, description="组时长 = 成员时长之和，落在 4–15s")
+    refs: list[VideoRef] = Field(default_factory=list, description="可选的分组级参考图")
+    reason: str = Field(default="", description="为什么这几镜可以合生")
+    prompt: str = Field(description="可复制提示词正文，按镜头分段")
+
+    def to_markdown(self) -> str:
+        lines = [
+            f"## {self.group_id} · {self.title}\n",
+            f"- 成员：{'、'.join(self.members)}\n",
+            f"- 时长：{self.duration}s\n",
+        ]
+        if self.refs:
+            lines.append("- 输入参考图：" + "；".join(r.to_markdown() for r in self.refs) + "\n")
+        if self.reason:
+            lines.append(f"- 理由：{self.reason}\n")
+        lines.append("\n### 可复制提示词\n\n")
+        lines.extend(f"> {line}\n" for line in self.prompt.splitlines())
+        return "".join(lines)
+
+
+class VideoPromptItem(BaseModel):
+    """清单里的一条逐镜/逐组索引：定位与状态，正文只在《视频提示词.md》里。"""
+
+    id: str = Field(description="MOTION-... 或 GROUP-...")
+    kind: Literal["MOTION", "GROUP"]
+    shot_ref: str = Field(default="", description="MOTION 对应的 SHOT")
+    group_id: str = Field(default="", description="MOTION 所属分组；空表示单拍")
+    duration: int = Field(default=0)
+    generate_mode: str = Field(default="")
+    first_frame: str = Field(default="", description="起始帧槽位 ID；空表示无")
+    last_frame: str = Field(default="", description="结束帧槽位 ID；空表示无")
+    prompt_hash: str = Field(default="", description="该条可复制正文的 sha256")
+    status: PromptStatus = Field(default="draft")
+
+
+class VideoPromptEntry(BaseModel):
+    """清单里的一份章节级《视频提示词.md》索引。"""
+
+    id: str = Field(description="稳定 id：vp-<hash8>，由 novel+chapter 派生")
+    novel: str
+    chapter: str = Field(description="章节目录名，如 第一章")
+    episode: str = Field(default="EP001")
+    path: str = Field(description="相对小说目录的路径：章节/<章节>/视频提示词.md")
+    status: PromptStatus = Field(default="draft")
+    body_hash: str = Field(default="", description="整份正文 sha256")
+    updated_at: str = Field(default="")
+    items: list[VideoPromptItem] = Field(default_factory=list)
+
+
+class VideoPromptDetail(VideoPromptEntry):
+    """单份《视频提示词.md》全文 + 模板对照副本。"""
+
+    body: str = Field(default="")
+    generated_body: str = Field(default="")
+
+
+class VideoPromptRequest(BaseModel):
+    """`POST /api/pipeline/video-prompts`：把 S4 定稿分镜编译成 S6 视频提示词。
+
+    `storyboards` 与 `novel_title`+`chapter_title` 二选一：前者直接编译请求里带的分镜
+    （单章/调试路径），后者读归档目录里的 `章节/<章节>/分镜.md`（落盘产物路径）。
+    """
+
+    novel_title: str = Field(default="", max_length=200, description="小说名；留空则不落盘")
+    chapter_title: str = Field(default="", max_length=200, description="章节标题；用于定位与落盘目录")
+    episode: str = Field(default="EP001", max_length=16, description="集号，进 MOTION/GROUP 编号")
+    storyboards: list[StoryboardGroup] = Field(
+        default_factory=list, description="S4 定稿分镜组表；留空则从归档的 分镜.md 读"
+    )
+    assets: Assets | None = Field(
+        default=None, description="视觉设定；用于出场设定与参考图绑定，留空则读归档资产文档"
+    )
+    language: Literal["zh", "en"] = Field(default="zh", description="可复制正文语言")
+    max_group_seconds: int = Field(default=15, ge=4, le=15, description="合生组时长上限（模型单条上限）")
+    use_llm: bool = Field(default=True, description="False 时只走确定性编译（零 LLM，便于回归）")
+    write: bool = Field(default=True, description="是否落盘到 章节/<章节>/视频提示词.md")
+    first_frames: dict[str, str] = Field(
+        default_factory=dict,
+        description="已落盘首帧图：键为 SHOT-EP001-001 或 G01:1，值为清单里的图片 id 或相对路径",
+    )
+    last_frames: dict[str, str] = Field(
+        default_factory=dict, description="已落盘尾帧图，键同上；挂尾帧必同时挂首帧"
+    )
+
+
+class VideoPromptResponse(BaseModel):
+    """M8 回告：逐镜/逐组结果 + 门禁 + 落盘情况。"""
+
+    novel_title: str = ""
+    chapter_title: str = ""
+    episode: str = "EP001"
+    motions: list[MotionPrompt] = Field(default_factory=list)
+    groups: list[GroupPrompt] = Field(default_factory=list)
+    document: str = Field(default="", description="整份《视频提示词.md》正文")
+    video_id: str = Field(default="", description="清单里的稳定 id（vp-...），编辑/定稿按它寻址")
+    path: str = Field(default="", description="落盘相对路径；未落盘为空")
+    written: bool = False
+    skipped_reason: str = Field(default="", description="未落盘原因（edited/approved 保护等）")
+    mock: bool = False
+    llm_calls: int = 0
+    prompt_version: str = ""
+    latency_ms: int = 0
+    stages: list[dict] = Field(default_factory=list)
+    gate_issues: list[GateIssue] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    total_duration: int = 0
 
 
 class ProgressEvent(BaseModel):
@@ -615,6 +968,116 @@ class MediaJobStatusResponse(BaseModel):
     jobs: list[dict] = Field(default_factory=list)
     counts: dict[str, int] = Field(default_factory=dict)
     quota: dict = Field(default_factory=dict)
+
+
+class MediaVideoPreviewRequest(BaseModel):
+    """POST /api/media/video/preview：算账不花钱。
+
+    `novel` + `chapter` 必须给：`MOTION-...` / `GROUP-...` 是**章内编号**，跨章跨书重号，
+    只按 entry_id 定位会拿到别的章/别的书的正文（P-1）。
+    """
+
+    entry_id: str = Field(description="MOTION-EP001-001 或 GROUP-EP001-01")
+    novel: str = Field(default="", description="小说名；投产链路必填")
+    chapter: str = Field(default="", description="章节标题；投产链路必填")
+    duration: int | None = Field(
+        default=None, ge=1, le=15, description="覆盖条目时长（整秒）；留空沿用 S6 定长"
+    )
+    seed: int | None = Field(default=None, description="固定种子；留空则每次不同")
+    first_frame_id: str = Field(default="", description="起始帧图片 id（mi-...）；空表示不挂")
+    last_frame_id: str = Field(default="", description="结束帧图片 id；挂尾帧必同时挂首帧")
+    reference_audio: str = Field(
+        default="", description="参考音频的真实样音路径（服务器可见路径）；空表示不挂"
+    )
+
+
+class MediaVideoPreviewResponse(BaseModel):
+    """预览回告：指纹 + 确认码 + 阻塞项 + 今日视频额度（按秒）。"""
+
+    job_id: str
+    novel: str
+    entry_id: str = ""
+    kind: str = Field(default="MOTION", description="MOTION / GROUP")
+    chapter: str = ""
+    video_id: str = Field(default="", description="所属章节级《视频提示词.md》索引 id")
+    title: str = ""
+    confirmation: str = Field(description="确认码：CONFIRM <job_id> <fingerprint[:12]>")
+    fingerprint: str = ""
+    prompt_hash: str = ""
+    prompt_chars: int = 0
+    provider: str = ""
+    model: str = ""
+    duration: int = Field(default=0, description="本次投产时长（整秒）")
+    duration_bounds: list[int] = Field(default_factory=list, description="provider 声明的时长上下限")
+    ratio: str = ""
+    seed: int | None = None
+    first_frame_id: str = ""
+    last_frame_id: str = ""
+    reference_audio: str = ""
+    first_frame: str = Field(default="", description="解析后的起始帧绝对路径")
+    last_frame: str = ""
+    state: str = "planned"
+    blocking: list[str] = Field(default_factory=list, description="非空表示现在提交必然失败")
+    cost_estimate: float | None = None
+    billing_unit: str = Field(default="second", description="计费单元；视频按秒")
+    allow_paid: bool = False
+    quota: dict = Field(default_factory=dict)
+    cached: MediaVideoRecord | None = Field(default=None, description="同指纹已有产物，无需重跑")
+    videos: list[MediaVideoRecord] = Field(default_factory=list)
+
+
+class MediaVideoGenerateRequest(BaseModel):
+    """POST /api/media/video/generate：必须带上与当前指纹匹配的确认码。"""
+
+    entry_id: str
+    confirmation: str = Field(description="预览返回的确认码，逐字回传")
+    novel: str = Field(default="", description="小说名；与 preview 一致")
+    chapter: str = Field(default="", description="章节标题；与 preview 一致")
+
+
+class MediaVideoCollectRequest(BaseModel):
+    """POST /api/media/video/collect：只取既有远端结果，不重复提交。"""
+
+    novel: str
+    job_id: str
+
+
+class MediaVideoSelectRequest(BaseModel):
+    """POST /api/media/videos/{id}/select。"""
+
+    video_id: str
+
+
+class MediaVideosResponse(BaseModel):
+    """GET /api/media/videos：某本小说已出的片子。"""
+
+    novel: str
+    videos: list[MediaVideoRecord] = Field(default_factory=list)
+
+
+class MediaVideoJobStatusResponse(BaseModel):
+    """GET /api/media/video/jobs：任务状态、资损告警与今日视频额度。"""
+
+    novel: str
+    jobs: list[dict] = Field(default_factory=list)
+    counts: dict[str, int] = Field(default_factory=dict)
+    quota: dict = Field(default_factory=dict)
+    alerts: list[dict] = Field(
+        default_factory=list, description="资损告警（video_alert），前端据此标红"
+    )
+
+
+class MediaVideoAuditResponse(BaseModel):
+    """GET /api/media/video/audit：任务记录与产物字节的对账结果。"""
+
+    novel: str
+    checked: int = 0
+    ok: int = 0
+    orphaned: list[str] = Field(default_factory=list, description="有远端任务号但本地无产物：先 collect")
+    missing_files: list[str] = Field(default_factory=list)
+    untracked_files: list[str] = Field(default_factory=list)
+    state_regressions: list[str] = Field(default_factory=list)
+    alerts: list[dict] = Field(default_factory=list)
 
 
 class ArchiveReport(BaseModel):

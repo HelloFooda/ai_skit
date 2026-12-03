@@ -309,7 +309,18 @@ function switchToLibrary() {
 
 function goGenerate() {
   tab.value = "generate";
+  /*
+   * 切回对话页必须重新拉候选：小说可能在资产库里被删了，而那个操作发生在
+   * 另一个组件里，App 收不到通知。只在 onMounted 拉一次的话，删掉的小说
+   * 会一直留在下拉里——「删了对话中还有」就是这么来的。
+   */
+  void loadNovelOptions();
   scrollToBottom();
+}
+
+/** 资产库删完小说后主动通知 App 刷新候选（见 AssetLibrary 的 deleted 事件） */
+function onNovelRemoved() {
+  void loadNovelOptions();
 }
 </script>
 
@@ -559,7 +570,7 @@ function goGenerate() {
       </div>
     </template>
 
-    <AssetLibrary v-else :prefer-novel="novelTitle" />
+    <AssetLibrary v-else :prefer-novel="novelTitle" @novels-changed="onNovelRemoved" />
   </main>
 
   <ChapterAssetDrawer

@@ -15,8 +15,11 @@ from ..core.schemas import (
     ProgressEvent,
     SkillCatalogResponse,
     SkillInfo,
+    VideoPromptRequest,
+    VideoPromptResponse,
     chapter_output,
 )
+from ..generation import video_prompts
 from ..generation.archive import archive_novel
 from ..generation.graph import PROGRESS, run_novel_pipeline, stream_novel_pipeline
 from ..generation.llm import extract_assets
@@ -249,3 +252,73 @@ async def run_novel_stream(req: NovelPipelineRequest):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/video-prompts", response_model=VideoPromptResponse)
+def run_video_prompts(req: VideoPromptRequest):
+    """S6：定稿分镜 → 视频提示词（`MOTION-...` + `GROUP-...`）。
+
+    输入二选一：请求里带 `storyboards`（单章/调试），或按 `novel_title` + `chapter_title`
+    回读归档的 `章节/<章节>/分镜.md`。资产同理：带 `assets` 或回读三类资产文档。
+
+    本阶段是**编译器不是创作者**：起点/终点/时长/台词/参考图沿用分镜，只补动态化展开；
+    `GROUP` 归组是纯函数（4–15s、同场次相邻、不重不漏），机检阻断即整份不落盘。
+    """
+    run_id = _run_id()
+    storyboards = list(req.storyboards)
+    assets = req.assets
+    if not storyboards:
+        if not (req.novel_title and req.chapter_title):
+            raise ValueError("缺少 storyboards，也没有 novel_title + chapter_title 可回读分镜")
+        storyboards = _load_storyboards(req.novel_title, req.chapter_title)
+    if assets is None and req.novel_title:
+        assets = video_prompts.load_assets_from_archive(None, req.novel_title)
+
+    response = video_prompts.generate(
+        storyboards,
+        assets,
+        options=video_prompts.CompileOptions(
+            novel_title=req.novel_title,
+            chapter_title=req.chapter_title,
+            episode=req.episode,
+            language=req.language,
+            max_group_seconds=req.max_group_seconds,
+            use_llm=req.use_llm,
+            write=req.write,
+        ),
+        first_frames=req.first_frames,
+        last_frames=req.last_frames,
+        root=None,
+    )
+    logger.bind(
+        event="video_prompts_done",
+        run_id=run_id,
+        novel=req.novel_title,
+        chapter=req.chapter_title,
+        motions=len(response.motions),
+        groups=len(response.groups),
+        written=response.written,
+        issues=len(response.gate_issues),
+        llm_calls=response.llm_calls,
+    ).info("video prompts compiled")
+    return response
+
+
+def _load_storyboards(novel: str, chapter_title: str) -> list:
+    """回读归档的 `章节/<章节>/分镜.md` 并解析成分镜组表。
+
+    归档层写的是 `## G01 · 15.0s · 场景` + `### 镜 1 · 4.0s · 全景 / 平视` 这套人读格式，
+    不是 `SHOT-...` 编号；M8 在这里桥接：解析后由编译层按集号合成 `SHOT-` / `MOTION-` 编号。
+    """
+    from ..generation.asset_store import read_document
+
+    try:
+        document = read_document(None, novel, f"章节/{chapter_title}/分镜.md")
+    except Exception as exc:  # 归档缺失统一转成 400 业务错误
+        raise ValueError(
+            f"读不到 {novel}/章节/{chapter_title}/分镜.md：{exc}；请先完成 S4 分镜归档"
+        ) from exc
+    groups = video_prompts.parse_storyboard_markdown(document.body)
+    if not groups:
+        raise ValueError(f"{chapter_title} 的 分镜.md 里没有解析出任何分镜组，请检查归档格式")
+    return groups

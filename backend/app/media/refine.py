@@ -192,9 +192,7 @@ def _replace_body(markdown: str, new_body: str) -> str:
             if start < 0:
                 start = index
             end = index + 1
-        elif start >= 0:
-            break
-        elif stripped:
+        elif start >= 0 or stripped:
             break
     if start < 0:
         raise RefineRejected("`### 可复制提示词` 段落为空，无法融合")

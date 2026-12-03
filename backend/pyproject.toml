@@ -14,6 +14,9 @@ dependencies = [
     "jinja2>=3.1",
     "pyyaml>=6.0",
     "loguru>=0.7,<1",
+    # 视频产物编码：fixture 厂商离线合成真 mp4（<video> 能播），
+    # 不依赖系统 ffmpeg 二进制，也不用 shell 调用。
+    "av>=13,<20",
 ]
 
 [dependency-groups]

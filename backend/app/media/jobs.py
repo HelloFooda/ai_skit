@@ -32,9 +32,12 @@ from pydantic import BaseModel, Field
 
 from ..generation.asset_store import novel_dir, resolve_root
 from .contract import MediaRef, MediaRequest, sanitize_detail
-from .settings import settings
 
-JobState = Literal["planned", "confirmed", "submitted", "done", "failed", "collected"]
+#: 任务状态机。`polling` 是视频专有的中间态（图片同步出图不会停在这里）；
+#: `collected` 表示"从远端找回的结果"，与"本地跑完的 done"区分开（M9-FR18）。
+JobState = Literal[
+    "planned", "confirmed", "submitted", "polling", "done", "failed", "collected"
+]
 
 MEDIA_DIR = "_media"
 LEDGER_NAME = "_media_ledger.json"
@@ -49,28 +52,33 @@ class QuotaExceeded(ValueError):
     """日额度已用完，熔断提交。"""
 
 
-class MediaJob(BaseModel):
-    """一条出图任务的持久记录。正文不存这里，只存 hash 与指纹。"""
+class BaseMediaJob(BaseModel):
+    """图片与视频任务的共同字段（PRD M9-FR2 的 P0-2：抽基类，避免字段深度耦合）。
 
-    job_id: str = Field(description="稳定 id：mj-<sha1(novel:prompt_id)[:10]>")
+    ## 为什么抽基类而不是复制一份
+
+    图片与视频的**闸门语义完全一样**：指纹绑定、确认码、submitted 核销、attempts、
+    原子落盘。差别只在业务字段（图片有 size/ratio，视频有 duration/首尾帧/motion_id）。
+    复制一份 `MediaVideoJob` 会让"改闸门"变成改两处，而闸门是资金底线——漏改一次
+    就是重复扣费。所以共同部分提到基类，差异部分由子类补。
+
+    ## 字段口径
+
+    - `prompt_hash` / `fingerprint`：正文本身**不进任务文件**，只存 hash；
+    - `state`：`planned → confirmed → submitted → polling → done|failed → collected`；
+    - `provider_job_id`：远端任务号，断线后靠它 `collect` 找回，而不是重新提交。
+    """
+
+    job_id: str
     novel: str
-    prompt_id: str
-    img_id: str = ""
-    title: str = ""
-    category: str = ""
-    asset_name: str = ""
     prompt_hash: str = Field(description="提示词正文 sha256；正文本身不进任务文件")
-    fingerprint: str = Field(description="prompt+provider+model+size+ratio+seed+refs 的 sha256")
+    fingerprint: str = Field(description="业务参数 + provider + 参考素材的 sha256")
     provider: str = ""
     model: str = ""
-    size: str = ""
-    ratio: str = ""
-    seed: int | None = None
     refs: list[dict[str, Any]] = Field(default_factory=list)
     state: JobState = "planned"
     provider_job_id: str | None = None
     output_dir: str = ""
-    images: list[dict[str, Any]] = Field(default_factory=list)
     error: dict[str, Any] | None = None
     attempts: int = 0
     created_at: str = ""
@@ -79,6 +87,20 @@ class MediaJob(BaseModel):
     @property
     def confirmation(self) -> str:
         return f"CONFIRM {self.job_id} {self.fingerprint[:12]}"
+
+
+class MediaJob(BaseMediaJob):
+    """一条出图任务的持久记录。"""
+
+    prompt_id: str
+    img_id: str = ""
+    title: str = ""
+    category: str = ""
+    asset_name: str = ""
+    size: str = ""
+    ratio: str = ""
+    seed: int | None = None
+    images: list[dict[str, Any]] = Field(default_factory=list)
 
 
 def utc_now() -> str:
@@ -136,8 +158,16 @@ def jobs_dir(root: str | Path | None, novel: str) -> Path:
     return media_dir(root, novel) / "jobs"
 
 
-def job_path(root: str | Path | None, novel: str, job_id: str) -> Path:
-    if not job_id.startswith("mj-") or not job_id[3:].isalnum():
+#: 图片任务 id 前缀。视频用 `mv-`，两类任务同住 `_media/jobs/`，靠前缀区分。
+IMAGE_PREFIX = "mj-"
+VIDEO_PREFIX = "mv-"
+
+
+def job_path(
+    root: str | Path | None, novel: str, job_id: str, *, prefix: str = IMAGE_PREFIX
+) -> Path:
+    """任务文件路径。id 必须带指定前缀且后缀纯字母数字——防止 `../` 之类的路径穿越。"""
+    if not job_id.startswith(prefix) or not job_id[len(prefix) :].isalnum():
         raise ValueError("任务 id 非法")
     return jobs_dir(root, novel) / f"{job_id}.json"
 
@@ -179,7 +209,7 @@ def list_jobs(root: str | Path | None, novel: str) -> list[MediaJob]:
     if not directory.is_dir():
         return []
     jobs: list[MediaJob] = []
-    for path in sorted(directory.glob("mj-*.json")):
+    for path in sorted(directory.glob(f"{IMAGE_PREFIX}*.json")):
         try:
             jobs.append(MediaJob.model_validate_json(path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -207,41 +237,115 @@ def read_ledger(root: str | Path | None = None) -> dict[str, Any]:
     return payload
 
 
-def today_usage(root: str | Path | None = None) -> dict[str, Any]:
+def today_usage(root: str | Path | None = None, *, modality: str = "image") -> dict[str, Any]:
+    """今日用量。`modality` 取 `image` / `video`，两个模态各自独立计数。
+
+    ## 为什么按模态分桶
+
+    图片按张计费、视频按秒计费，两者**不能共用一个计数器**：图片额度用完了，
+    视频额度不该跟着熔断（反之亦然）。所以账本每天一条记录，里面按模态再分一层：
+
+    ```
+    {"days": {"2026-12-03": {"image": {"submitted": 3, "cost": 1.2},
+                             "video": {"submitted": 1, "cost": 0.0, "seconds": 8}}}}
+    ```
+
+    旧账本（没有模态层的 `{"submitted": n, "cost": x}`）**按图片读**——那时只有图片，
+    这样升级后历史额度不会被清零。
+    """
     day = date.today().isoformat()
-    entry = read_ledger(root)["days"].get(day) or {}
+    raw = read_ledger(root)["days"].get(day) or {}
+    entry = _bucket(raw, modality)
+    quota = _quota_for(modality)
+    submitted = int(entry.get("submitted") or 0)
+    seconds = int(entry.get("seconds") or 0)
+    # `remaining` 必须用**与额度同一量纲**的已用量来算：图片额度按张、视频额度按秒。
+    # 视频这里若拿 submitted（次数）去减秒额度，会算出"还剩 77 秒"这种假余量（P-2）。
+    used = seconds if modality == "video" else submitted
     return {
         "date": day,
-        "submitted": int(entry.get("submitted") or 0),
+        "modality": modality,
+        "submitted": submitted,
+        "seconds": seconds,
         "cost": float(entry.get("cost") or 0.0),
-        "quota": settings.daily_quota,
-        "remaining": max(0, settings.daily_quota - int(entry.get("submitted") or 0))
-        if settings.daily_quota
-        else None,
+        "quota": quota,
+        "remaining": max(0, quota - used) if quota else None,
     }
 
 
-def check_quota(root: str | Path | None = None) -> None:
-    """提交前调用。超限抛 `QuotaExceeded`——这属于本地预检，不核销确认码。"""
-    if settings.daily_quota <= 0:
+def _bucket(raw: dict[str, Any], modality: str) -> dict[str, Any]:
+    """从一天的账本里取某个模态的桶；兼容没有模态层的旧格式。"""
+    nested = raw.get(modality)
+    if isinstance(nested, dict):
+        return nested
+    if modality == "image" and ("submitted" in raw or "cost" in raw):
+        return raw  # 旧格式：只有图片，直接当图片桶
+    return {}
+
+
+def _quota_for(modality: str) -> int:
+    from .settings import settings as media_settings
+
+    if modality == "video":
+        return int(getattr(media_settings, "video_daily_quota", 0) or 0)
+    return int(media_settings.daily_quota or 0)
+
+
+def check_quota(
+    root: str | Path | None = None, *, modality: str = "image", need: int = 0
+) -> None:
+    """提交前调用。超限抛 `QuotaExceeded`——这属于本地预检，不核销确认码。
+
+    ## 两个模态的额度单位不同
+
+    图片按**张**计（额度 = 今天还能提交几次），视频按**秒**计（额度 = 今天还能出多少秒）。
+    所以视频闸门比的是"已用秒数 + 本次秒数 > 额度"，而不是提交次数——按次数比会让
+    额度 60 秒的配置在出了 60 条 1 秒片之后才熔断，等于没有闸门。
+    """
+    quota = _quota_for(modality)
+    if quota <= 0:
         return
-    usage = today_usage(root)
-    if usage["submitted"] >= settings.daily_quota:
+    usage = today_usage(root, modality=modality)
+    if modality == "video":
+        if usage["seconds"] + max(0, int(need)) > quota:
+            raise QuotaExceeded(
+                f"今日视频额度 {quota} 秒，已用 {usage['seconds']} 秒，本条约 {need} 秒，"
+                "熔断停止；明日再跑或调整 MEDIA_VIDEO_DAILY_QUOTA"
+            )
+        return
+    if usage["submitted"] >= quota:
         raise QuotaExceeded(
-            f"今日提交已达上限 {settings.daily_quota} 次，熔断停止；明日再跑或调整 MEDIA_DAILY_QUOTA"
+            f"今日提交已达上限 {quota} 次，熔断停止；明日再跑或调整 MEDIA_DAILY_QUOTA"
         )
 
 
-def record_usage(root: str | Path | None, *, cost: float = 0.0, count: int = 1) -> None:
-    """只在请求**真正发出后**调用（成功或失败都算一次提交）。"""
+def record_usage(
+    root: str | Path | None,
+    *,
+    cost: float = 0.0,
+    count: int = 1,
+    seconds: int = 0,
+    modality: str = "image",
+) -> None:
+    """只在请求**真正发出后**调用（成功或失败都算一次提交）。
+
+    视频额外累计 `seconds`：按秒计费的额度闸门要的是"今天已经出/提交了多少秒"，
+    不是"提交了几次"。两者都记，报表才说得清。
+    """
     path = ledger_path(root)
     document = read_ledger(root)
     day = date.today().isoformat()
-    entry = document["days"].setdefault(day, {"submitted": 0, "cost": 0.0})
-    entry["submitted"] = int(entry.get("submitted") or 0) + count
-    entry["cost"] = round(float(entry.get("cost") or 0.0) + cost, 4)
+    day_entry = document["days"].setdefault(day, {})
+    # 旧格式（无模态层）先原地升级成图片桶，避免历史数据被覆盖。
+    if "submitted" in day_entry or "cost" in day_entry:
+        legacy = {"submitted": day_entry.pop("submitted", 0), "cost": day_entry.pop("cost", 0.0)}
+        day_entry.setdefault("image", legacy)
+    bucket = day_entry.setdefault(modality, {})
+    bucket["submitted"] = int(bucket.get("submitted") or 0) + count
+    bucket["cost"] = round(float(bucket.get("cost") or 0.0) + cost, 4)
+    if modality == "video":
+        bucket["seconds"] = int(bucket.get("seconds") or 0) + int(seconds or 0)
     document["updated_at"] = utc_now()
-    # 只保留最近 60 天，避免账本无限增长
     days = document["days"]
     for stale in sorted(days)[:-60]:
         days.pop(stale, None)

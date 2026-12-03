@@ -10,8 +10,9 @@
 默认值一律留空或给离线实现。厂商事实（默认地址、参数映射、能力声明）全部在
 `app/media/providers/` 里。
 
-唯一的例外是 `image_api_key` 的别名：它额外认一个业界常见的环境变量名，方便已有部署
-不用把 key 填两遍。这属于配置兼容，不是业务耦合——换厂商时删掉那一行别名即可。
+唯一的例外是 `image_api_key` / `video_api_key` 的别名：两者都额外认 `ARK_API_KEY`，
+方便同一把方舟 key 同时打开两个通道、不用填两遍。这属于配置兼容，不是业务耦合
+——换厂商时删掉那两行别名即可。
 
 ## 安全默认
 
@@ -74,6 +75,81 @@ class MediaSettings(BaseSettings):
 
     # ---- 成本估算（仅用于预览展示，不参与计费）
     cost_per_image: float = Field(default=0.0, ge=0, description="单张图预估成本，0 表示未配置")
+
+    # ---- 视频通道（M9）：与图片完全独立的一套 provider / 额度 / 轮询参数
+    #
+    # 为什么视频要独立配一整套而不是复用图片那套：图片按张计费、同步返回；
+    # 视频按秒计费、异步轮询。共用一个 provider 字段会让"换图片厂商"顺带把视频
+    # 也换掉，额度也会互相串。所以两者各有一份，默认都指向 fixture 离线实现。
+    video_provider: str = Field(
+        default="fixture", description="视频 provider 名；可选值见 providers/registry.py"
+    )
+    video_model: str = Field(default="", description="视频模型名或接入点 ID；由 provider 解释")
+    video_base_url: str = Field(default="", description="视频端点；留空由 provider 用默认地址")
+    video_api_key: str = Field(
+        default="",
+        # 与 image_api_key 同款兼容：同一把方舟 key 可同时开图片/视频两个通道。
+        # 保留 MEDIA_VIDEO_* 独立字段，是为了换厂商时视频不被图片配置顺带改掉。
+        validation_alias=AliasChoices("MEDIA_VIDEO_API_KEY", "ARK_API_KEY"),
+        description="优先 MEDIA_VIDEO_API_KEY，回退 ARK_API_KEY；只进请求头，不入日志",
+    )
+    video_ratio: str = Field(
+        default="16:9",
+        description=(
+            "视频画幅比例，作为一级参数 `ratio` 传给厂商；"
+            "留空或填 adaptive 表示由模型按输入自适应（部分厂商在首帧场景仅支持 adaptive）"
+        ),
+    )
+    video_resolution: str = Field(
+        default="720p",
+        description=(
+            "视频分辨率一级参数 `resolution`；留空表示不传、用厂商默认。"
+            "低档位模型（fast / mini）通常只支持 480p、720p，填 1080p 会被厂商拒"
+        ),
+    )
+    video_generate_audio: bool = Field(
+        default=True,
+        description="是否生成有声视频（厂商参数 `generate_audio`）；分镜台词依赖此项为真",
+    )
+    video_watermark: bool = Field(
+        default=False, description="是否打 AI 生成水印（厂商参数 `watermark`）"
+    )
+    video_duration_range: str = Field(
+        default="4,15", description="单条视频时长上下限（整秒），形如 `4,15`"
+    )
+    video_daily_quota: int = Field(
+        default=0, ge=0, description="每日视频额度（按秒累计）；0 表示不限"
+    )
+    video_max_concurrent: int = Field(
+        default=1,
+        ge=1,
+        le=8,
+        description=(
+            "视频并发上限；异步易撞厂商限流，默认串行。"
+            "**当前为预留配置**：单条投产走独立 SSE 连接，天然并发由前端点击决定；"
+            "真正生效需要批量投产队列（PRD 明确留到多条目批量阶段），见 B-04 同源说明"
+        ),
+    )
+    video_poll_interval: float = Field(default=30.0, gt=0, description="单条轮询间隔秒数")
+    video_poll_timeout: float = Field(default=600.0, gt=0, description="单条总超时秒数")
+    cost_per_second: float = Field(
+        default=0.0, ge=0, description="每秒视频预估成本，仅用于预览展示"
+    )
+
+    @property
+    def video_duration_bounds(self) -> tuple[int, int]:
+        """把 `4,15` 解析成 (4, 15)；写错则回退到 4–15 并保证 low ≤ high。"""
+        raw = (self.video_duration_range or "").replace("，", ",")
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if len(parts) != 2:
+            return (4, 15)
+        try:
+            low, high = int(parts[0]), int(parts[1])
+        except ValueError:
+            return (4, 15)
+        if low < 1 or high < low:
+            return (4, 15)
+        return (low, high)
 
 
 settings = MediaSettings()

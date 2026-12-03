@@ -248,6 +248,95 @@ export function regenerateAssetPrompt(id: string): Promise<PromptDetail> {
   });
 }
 
+/**
+ * 删除回告。删除一律**移入回收站**而不是直接抹盘（AGENTS.md「可归档、不可静默清理」），
+ * 所以 `trash_path` 是找回数据的唯一线索，前端必须展示出来。
+ */
+export interface AssetDeleteResult {
+  deleted: "prompt" | "novel";
+  novel: string;
+  /** 相对 <asset_root> 的回收站落点，如 _trash/20261203-192800-冒姓琅琊-角色-王扬 */
+  trash_path: string;
+  asset_name?: string;
+  category?: string;
+  removed_images?: number;
+  entries?: number;
+  images?: number;
+  videos?: number;
+  video_prompts?: number;
+  chapters?: number;
+}
+
+/** 删除单个资产条目（整个条目目录：资产事实 + 提示词 + 已出图） */
+export function deleteAssetPrompt(id: string): Promise<AssetDeleteResult> {
+  return assetFetch(`/api/assets/prompts/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** 删除整本小说（连带图片/视频/任务记录/清单；全局额度账本不动） */
+export function deleteAssetNovel(novel: string): Promise<AssetDeleteResult> {
+  return assetFetch(`/api/assets/novels/${encodeURIComponent(novel)}`, { method: "DELETE" });
+}
+
+export interface TrashItem {
+  name: string;
+  path: string;
+  /** 形如 20261203-192800 */
+  deleted_at: string;
+  /** 可读标签，如「王扬（角色）」或小说名 */
+  label: string;
+  kind: "novel" | "prompt" | "unknown";
+  novel: string;
+  category: string;
+  /** 这一格里还有多少文件 */
+  files: number;
+  /** 是否带索引快照，能补回清单 */
+  restorable: boolean;
+}
+
+export interface AssetRestoreResult {
+  restored: "novel" | "prompt";
+  novel: string;
+  path: string;
+  /** 补回的清单条目数 */
+  entries: number;
+  images: number;
+  deleted_at: string;
+}
+
+/** 回收站内容：删了什么、何时删的、还剩多少文件、能否恢复 */
+export function listAssetTrash(): Promise<TrashItem[]> {
+  return assetFetch("/api/assets/trash");
+}
+
+/** 从回收站恢复：挪回原位 + 照索引快照补回清单 */
+export function restoreAssetTrash(name: string): Promise<AssetRestoreResult> {
+  return assetFetch(`/api/assets/trash/${encodeURIComponent(name)}/restore`, {
+    method: "POST",
+  });
+}
+
+export interface TrashPurgeResult {
+  /** 抹掉的项数；单项删除为 1 */
+  purged: number;
+  /** 抹掉的文件总数 */
+  files: number;
+  name: string;
+  novel: string;
+  deleted_at: string;
+}
+
+/** 彻底删除回收站里的一项：**真删盘，不可恢复** */
+export function purgeAssetTrash(name: string): Promise<TrashPurgeResult> {
+  return assetFetch(`/api/assets/trash/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+}
+
+/** 清空整个回收站：**真删盘，不可恢复** */
+export function purgeAllAssetTrash(): Promise<TrashPurgeResult> {
+  return assetFetch("/api/assets/trash", { method: "DELETE" });
+}
+
 export async function listSkills(categories?: string[]): Promise<SkillCatalogResponse> {
   const query = categories?.length
     ? `?categories=${encodeURIComponent(categories.join(","))}`
@@ -623,6 +712,421 @@ export async function generateMediaStream(
       else if (event === "media") handlers.onMedia(payload as MediaImageRecord);
       else if (event === "done") handlers.onDone(payload);
       else if (event === "error") handlers.onError(payload.message || "出图失败");
+    }
+  }
+}
+
+/** ---------------------------------------------------------------- 视频提示词（S6） */
+
+/** 清单里的一条逐镜/逐组索引：定位与状态，正文只在《视频提示词.md》里 */
+export interface VideoPromptItem {
+  id: string;
+  kind: "MOTION" | "GROUP";
+  shot_ref: string;
+  /** MOTION 所属分组；空表示单拍 */
+  group_id: string;
+  duration: number;
+  generate_mode: string;
+  /** 起始帧槽位 ID；空表示无 */
+  first_frame: string;
+  last_frame: string;
+  prompt_hash: string;
+  status: PromptStatus;
+}
+
+/** 清单里的一份章节级《视频提示词.md》索引 */
+export interface VideoPromptEntry {
+  id: string;
+  novel: string;
+  chapter: string;
+  episode: string;
+  path: string;
+  status: PromptStatus;
+  body_hash: string;
+  updated_at: string;
+  items: VideoPromptItem[];
+}
+
+/** 单份全文 + 模板对照副本 */
+export interface VideoPromptDetail extends VideoPromptEntry {
+  body: string;
+  generated_body: string;
+}
+
+export function listVideoPrompts(novel: string): Promise<VideoPromptEntry[]> {
+  return assetFetch(`/api/assets/novels/${encodeURIComponent(novel)}/video-prompts`);
+}
+
+export function getVideoPrompt(videoId: string): Promise<VideoPromptDetail> {
+  return assetFetch(`/api/assets/video-prompts/${encodeURIComponent(videoId)}`);
+}
+
+/** 保存人工编辑：后端校验 MOTION 结构与可复制段落，状态置 edited */
+export function saveVideoPrompt(videoId: string, body: string): Promise<VideoPromptDetail> {
+  return assetFetch(`/api/assets/video-prompts/${encodeURIComponent(videoId)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ body }),
+  });
+}
+
+/** S6：定稿分镜 → 视频提示词。回读归档的分镜.md，本阶段是编译器不是创作者 */
+export interface VideoPromptCompileRequest {
+  novel_title: string;
+  chapter_title: string;
+  episode?: string;
+  language?: "zh" | "en";
+  max_group_seconds?: number;
+  /** False 时只走确定性编译（零 LLM），便于离线回归 */
+  use_llm?: boolean;
+  write?: boolean;
+}
+
+/**
+ * 后端 `VideoPromptResponse` 的逐字映射（`app/core/schemas.py`）。
+ *
+ * 曾经这里写成 `novel/chapter/blocking/issues`，与后端 `novel_title/chapter_title/
+ * gate_issues` 对不上；`assetFetch` 直接 `res.json()` 断言类型，`vue-tsc` 抓不到，
+ * 于是「机检未通过」这条最常见的失败路径会在运行时炸
+ * `Cannot read properties of undefined (reading 'length')`（P-3）。
+ * 字段名一律照后端抄，不在这里做重命名。
+ */
+export interface VideoPromptCompileResponse {
+  novel_title: string;
+  chapter_title: string;
+  episode: string;
+  motions: Array<{
+    motion_id: string;
+    title?: string;
+    shot_ref?: string;
+    duration: number;
+    generate_mode: string;
+  }>;
+  groups: Array<{ group_id: string; duration: number; members: string[] }>;
+  /** 整份正文；未落盘时也有值（便于前端预览），但不代表已写盘 */
+  document?: string;
+  /** 清单里的稳定 id（vp-...）；落盘后才有 */
+  video_id: string;
+  /** 落盘相对路径；未落盘为空 */
+  path: string;
+  written: boolean;
+  /** 未落盘原因（edited/approved 保护、机检阻断等） */
+  skipped_reason?: string;
+  mock?: boolean;
+  llm_calls: number;
+  prompt_version: string;
+  /** 机检问题；**阻断项也在这一个数组里**，没有单独的 blocking 字段 */
+  gate_issues: Array<{ code: string; group_id?: string; detail: string }>;
+  warnings: string[];
+  total_duration?: number;
+  latency_ms?: number;
+}
+
+export function compileVideoPrompts(
+  req: VideoPromptCompileRequest,
+): Promise<VideoPromptCompileResponse> {
+  return assetFetch("/api/pipeline/video-prompts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+}
+
+/** 定稿：edited → approved；之后重跑不会再覆盖主文件 */
+export function approveVideoPrompt(videoId: string): Promise<VideoPromptDetail> {
+  return assetFetch(`/api/assets/video-prompts/${encodeURIComponent(videoId)}/approve`, {
+    method: "POST",
+  });
+}
+
+/** ---------------------------------------------------------------- 出片（S7 视频投产） */
+
+/** 一条已落盘的视频；完整技术档案走 getVideoSidecar */
+export interface MediaVideoRecord {
+  id: string;
+  /** MOTION-EP001-001 或 GROUP-EP001-01；一条任务 = 一个条目 */
+  entry_id: string;
+  kind: "MOTION" | "GROUP";
+  prompt_id: string;
+  novel: string;
+  category: string;
+  asset_name: string;
+  /** 该条目的第几版；只增不减，旧片留着能退 */
+  version: number;
+  /** 相对小说目录的路径，读片走 videoFileUrl */
+  path: string;
+  sidecar: string;
+  mime: string;
+  bytes: number;
+  sha256: string;
+  /** 视频时长（整秒）；按秒计费的依据 */
+  duration: number;
+  width: number | null;
+  height: number | null;
+  provider: string;
+  model: string;
+  ratio: string;
+  seed: number | null;
+  first_frame: string;
+  last_frame: string;
+  fingerprint: string;
+  job_id: string;
+  provider_job_id: string;
+  selected: boolean;
+  created_at: string;
+}
+
+/** 视频任务状态：比图片多 polling 中间态与 collected 终态 */
+export type VideoJobState =
+  | "planned"
+  | "confirmed"
+  | "submitted"
+  | "polling"
+  | "done"
+  | "collected"
+  | "failed";
+
+/** 预览回告：算账不花钱，给确认码与阻塞项 */
+export interface MediaVideoPreview {
+  job_id: string;
+  novel: string;
+  entry_id: string;
+  kind: "MOTION" | "GROUP";
+  chapter: string;
+  video_id: string;
+  title: string;
+  /** 确认码：CONFIRM <job_id> <fingerprint[:12]>，改任何参数都会失效 */
+  confirmation: string;
+  fingerprint: string;
+  prompt_hash: string;
+  prompt_chars: number;
+  provider: string;
+  model: string;
+  /** 本次投产时长（整秒） */
+  duration: number;
+  duration_bounds: number[];
+  ratio: string;
+  seed: number | null;
+  first_frame_id: string;
+  last_frame_id: string;
+  reference_audio: string;
+  first_frame: string;
+  last_frame: string;
+  state: VideoJobState;
+  /** 非空表示现在提交必然失败 */
+  blocking: string[];
+  cost_estimate: number | null;
+  /** 计费单元；视频按秒 */
+  billing_unit: string;
+  allow_paid: boolean;
+  quota: {
+    date: string;
+    modality: string;
+    submitted: number;
+    seconds: number;
+    cost: number;
+    quota: number;
+    remaining: number | null;
+  };
+  cached: MediaVideoRecord | null;
+  videos: MediaVideoRecord[];
+}
+
+/** 一条视频任务的状态（前端按 state 渲染转圈/打勾/重跑） */
+export interface MediaVideoJob {
+  job_id: string;
+  novel: string;
+  entry_id: string;
+  kind: "MOTION" | "GROUP";
+  prompt_id: string;
+  title: string;
+  duration: number;
+  ratio: string;
+  seed: number | null;
+  state: VideoJobState;
+  provider_job_id: string | null;
+  progress: number;
+  remote_state: string;
+  cost: number;
+  latency_ms: number;
+  attempts: number;
+  error: Record<string, unknown> | null;
+  videos: MediaVideoRecord[];
+  created_at: string;
+  updated_at: string;
+}
+
+/** 资损告警：四类异常，前端在 /jobs 标红 */
+export interface VideoAlert {
+  ts: string;
+  event: string;
+  alert: string;
+  job_id: string;
+  detail: string;
+  [key: string]: unknown;
+}
+
+export interface MediaVideoJobStatusResponse {
+  novel: string;
+  jobs: MediaVideoJob[];
+  counts: Record<string, number>;
+  quota: MediaVideoPreview["quota"];
+  alerts: VideoAlert[];
+}
+
+export interface MediaVideoAuditResponse {
+  novel: string;
+  checked: number;
+  ok: number;
+  /** 有远端任务号但本地无产物：先 collect 再谈重试 */
+  orphaned: string[];
+  missing_files: string[];
+  untracked_files: string[];
+  state_regressions: string[];
+  alerts: VideoAlert[];
+}
+
+export interface MediaVideosResponse {
+  novel: string;
+  videos: MediaVideoRecord[];
+}
+
+export interface MediaVideoStreamHandlers {
+  onProgress: (event: ProgressEvent & { progress?: number }) => void;
+  /** 落盘后推一条 */
+  onMedia: (video: MediaVideoRecord) => void;
+  onDone: (payload: {
+    cached: boolean;
+    video?: MediaVideoRecord;
+    videos?: MediaVideoRecord[];
+  }) => void;
+  onError: (message: string, detail?: Record<string, unknown>) => void;
+  signal?: AbortSignal;
+}
+
+/** 读视频本体：路径相对小说目录，后端校验越界与后缀 */
+export function videoFileUrl(novel: string, path: string): string {
+  return `/api/media/video/file?novel=${encodeURIComponent(novel)}&path=${encodeURIComponent(path)}`;
+}
+
+export interface VideoPreviewOptions {
+  /** 小说名；**投产链路必填**——`MOTION-...` 是章内编号，跨章跨书重号（P-1） */
+  novel?: string;
+  /** 章节标题；与 novel 一起把查找范围钉死到一份文档 */
+  chapter?: string;
+  duration?: number | null;
+  seed?: number | null;
+  first_frame_id?: string;
+  last_frame_id?: string;
+  reference_audio?: string;
+}
+
+export function previewVideo(
+  entryId: string,
+  options: VideoPreviewOptions = {},
+): Promise<MediaVideoPreview> {
+  return assetFetch("/api/media/video/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      entry_id: entryId,
+      novel: options.novel ?? "",
+      chapter: options.chapter ?? "",
+      duration: options.duration ?? null,
+      seed: options.seed ?? null,
+      first_frame_id: options.first_frame_id ?? "",
+      last_frame_id: options.last_frame_id ?? "",
+      reference_audio: options.reference_audio ?? "",
+    }),
+  });
+}
+
+export function listVideos(novel: string, entryId = ""): Promise<MediaVideosResponse> {
+  const query = entryId
+    ? `?novel=${encodeURIComponent(novel)}&entry_id=${encodeURIComponent(entryId)}`
+    : `?novel=${encodeURIComponent(novel)}`;
+  return assetFetch(`/api/media/videos${query}`);
+}
+
+export function selectVideo(videoId: string): Promise<MediaVideoRecord> {
+  return assetFetch(`/api/media/videos/${encodeURIComponent(videoId)}/select`, {
+    method: "POST",
+  });
+}
+
+export function getVideoSidecar(videoId: string): Promise<Record<string, unknown>> {
+  return assetFetch(`/api/media/videos/${encodeURIComponent(videoId)}/sidecar`);
+}
+
+export function listVideoJobs(novel: string): Promise<MediaVideoJobStatusResponse> {
+  return assetFetch(`/api/media/video/jobs?novel=${encodeURIComponent(novel)}`);
+}
+
+export function auditVideos(novel: string): Promise<MediaVideoAuditResponse> {
+  return assetFetch(`/api/media/video/audit?novel=${encodeURIComponent(novel)}`);
+}
+
+/** 只取既有远端结果，绝不重复提交（不重复计费） */
+export function collectVideo(
+  novel: string,
+  jobId: string,
+): Promise<{ job_id: string; state: string; collected: boolean; reason?: string; videos: MediaVideoRecord[] }> {
+  return assetFetch("/api/media/video/collect", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ novel, job_id: jobId }),
+  });
+}
+
+/**
+ * 提交出片。事件：progress 若干（含 polling 中间态）→ media → done；失败走 error。
+ * 与出图共用同一套 SSE 解析手法；差别是轮询期间每轮都推 progress，连接不会静默。
+ */
+export async function generateVideoStream(
+  entryId: string,
+  confirmation: string,
+  handlers: MediaVideoStreamHandlers & { novel?: string; chapter?: string },
+): Promise<void> {
+  const res = await fetch("/api/media/video/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      entry_id: entryId,
+      confirmation,
+      novel: handlers.novel ?? "",
+      chapter: handlers.chapter ?? "",
+    }),
+    signal: handlers.signal,
+  });
+  if (!res.ok || !res.body) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "请求失败");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let split: number;
+    while ((split = buffer.indexOf("\n\n")) >= 0) {
+      const frame = buffer.slice(0, split);
+      buffer = buffer.slice(split + 2);
+      let event = "";
+      let data = "";
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event: ")) event = line.slice(7);
+        else if (line.startsWith("data: ")) data += line.slice(6);
+      }
+      if (!event || !data) continue;
+      const payload = JSON.parse(data);
+      if (event === "progress") handlers.onProgress(payload as ProgressEvent);
+      else if (event === "media") handlers.onMedia(payload as MediaVideoRecord);
+      else if (event === "done") handlers.onDone(payload);
+      else if (event === "error")
+        handlers.onError(payload.message || "出片失败", payload as Record<string, unknown>);
     }
   }
 }

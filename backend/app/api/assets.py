@@ -18,22 +18,40 @@ from fastapi import APIRouter
 from loguru import logger
 
 from ..core.schemas import (
+    AssetDeleteResult,
     AssetDocument,
+    AssetRestoreResult,
     ChapterEntry,
     NovelAssetSummary,
     PromptDetail,
     PromptEntry,
     PromptSaveRequest,
+    TrashItem,
+    TrashPurgeResult,
+    VideoPromptDetail,
+    VideoPromptEntry,
 )
 from ..generation.asset_store import (
     approve_prompt,
+    delete_novel,
+    delete_prompt,
     list_chapters,
     list_novels,
     list_prompts,
+    list_trash,
+    purge_all_trash,
+    purge_trash,
     read_document,
     read_prompt,
     regenerate_prompt,
+    restore_trash,
     save_prompt,
+)
+from ..generation.video_prompts import (
+    approve_video_prompt,
+    list_video_prompts,
+    read_video_prompt,
+    save_video_prompt,
 )
 
 router = APIRouter(prefix="/api/assets", tags=["assets"])
@@ -95,3 +113,119 @@ def regenerate(prompt_id: str):
         "asset prompt regenerated"
     )
     return detail
+
+
+# ---------------------------------------------------------------- 视频提示词（M8 / S6）
+
+@router.get("/novels/{novel}/video-prompts", response_model=list[VideoPromptEntry])
+def get_video_prompts(novel: str):
+    """某本小说各章的视频提示词索引（逐镜/逐组状态在这里，正文读单份）。"""
+    return list_video_prompts(None, novel)
+
+
+@router.get("/video-prompts/{video_id}", response_model=VideoPromptDetail)
+def get_video_prompt(video_id: str):
+    """单份《视频提示词.md》全文；`generated_body` 非空表示有模板对照版本。"""
+    return read_video_prompt(None, video_id)
+
+
+@router.put("/video-prompts/{video_id}", response_model=VideoPromptDetail)
+def update_video_prompt(video_id: str, req: PromptSaveRequest):
+    """保存人工编辑：校验 MOTION 结构与可复制段落、原子写回、状态置 edited。"""
+    detail = save_video_prompt(None, video_id, req.body)
+    logger.bind(event="video_prompt_saved", video_id=video_id, chars=len(detail.body)).info(
+        "video prompt saved"
+    )
+    return detail
+
+
+@router.post("/video-prompts/{video_id}/approve", response_model=VideoPromptDetail)
+def approve_video(video_id: str):
+    """定稿：edited → approved；之后 M8 重跑不会再覆盖主文件。"""
+    detail = approve_video_prompt(None, video_id)
+    logger.bind(event="video_prompt_approved", video_id=video_id).info("video prompt approved")
+    return detail
+
+
+# ------------------------------------------------------------------ 删除
+
+@router.delete("/novels/{novel}", response_model=AssetDeleteResult)
+def remove_novel(novel: str):
+    """删除整本小说：目录整体移入回收站，连带图片/视频/任务记录/清单。
+
+    **不删** `assets/_media_ledger.json`——那是跨小说共用的全局计费账本，
+    钱已经花出去了，账本必须留着（见 `asset_store.delete_novel`）。
+    """
+    result = delete_novel(None, novel)
+    logger.bind(event="asset_delete", target="novel", novel=novel).warning(
+        "novel moved to trash: {} -> {}", novel, result["trash_path"]
+    )
+    return result
+
+
+@router.delete("/prompts/{prompt_id}", response_model=AssetDeleteResult)
+def remove_prompt(prompt_id: str):
+    """删除单个资产条目：整个条目目录（资产事实 + 提示词 + 已出图 + 备份）移入回收站。
+
+    按**条目目录**整体删而不是只删提示词文件——只删提示词会留下没有归属的资产
+    事实与孤儿图片，资产库树上那行还在、点进去却没有正文。
+    """
+    result = delete_prompt(None, prompt_id)
+    logger.bind(
+        event="asset_delete", target="prompt", prompt_id=prompt_id, novel=result["novel"]
+    ).warning("prompt entry moved to trash: {}", result["trash_path"])
+    return result
+
+
+@router.get("/trash", response_model=list[TrashItem])
+def get_trash():
+    """回收站内容：删了什么、何时删的、还剩多少文件、能否恢复。
+
+    只回目录名是不够的——用户看不出删的是整本小说还是某个角色，也不知道
+    能不能找回来。所以带上 `kind` / `label` / `files` / `restorable`。
+    """
+    return list_trash(None)
+
+
+@router.post("/trash/{name}/restore", response_model=AssetRestoreResult)
+def restore_from_trash(name: str):
+    """从回收站恢复：挪回原位 + 照 `_deleted_manifest.json` 补回清单索引。
+
+    只挪目录不补索引的话，磁盘上有文件、清单里没条目——资产库不显示、
+    接口按 id 也找不到，等于恢复了个寂寞。
+    """
+    result = restore_trash(None, name)
+    logger.bind(event="asset_restore", name=name).warning(
+        "restored from trash: {} -> {}", name, result["path"]
+    )
+    return result
+
+
+# ------------------------------------------------------------------ 彻底删除
+
+@router.delete("/trash/{name}", response_model=TrashPurgeResult)
+def purge_one_from_trash(name: str):
+    """彻底删除回收站里的一项：**真删盘，不可恢复**。
+
+    回收站只进不出就没法当垃圾站用——删错了能找回，删对了也永远清不掉。
+    这一层是真删除，前端必须二次确认。
+    """
+    result = purge_trash(None, name)
+    logger.bind(event="asset_purge", name=name).warning(
+        "purged from trash: {} ({} files)", name, result["files"]
+    )
+    return result
+
+
+@router.delete("/trash", response_model=TrashPurgeResult)
+def purge_all_from_trash():
+    """清空整个回收站：**真删盘，不可恢复**。
+
+    全项目唯一一个「一按下去很多东西永久消失」的入口，前端必须列出总项数与
+    总文件数再让用户确认。
+    """
+    result = purge_all_trash(None)
+    logger.bind(event="asset_purge", name="*").warning(
+        "purged whole trash: {} items / {} files", result["purged"], result["files"]
+    )
+    return result

@@ -16,6 +16,7 @@ from functools import lru_cache
 from ..contract import MediaError, MediaProvider
 from ..settings import settings
 from .fixture import FixtureProvider
+from .fixture_video import FixtureVideoProvider
 
 #: 允许在 `allow_paid=False` 下运行的离线实现。
 OFFLINE_PROVIDERS = frozenset({"fixture"})
@@ -28,10 +29,25 @@ def _load_ark() -> MediaProvider:
     return ArkSeedreamProvider()
 
 
-#: 注册表：新增厂商只加一行。键是 `MEDIA_IMAGE_PROVIDER` 的取值。
+#: 图片注册表：新增厂商只加一行。键是 `MEDIA_IMAGE_PROVIDER` 的取值。
 PROVIDERS = {
     "fixture": FixtureProvider,
     "ark": _load_ark,
+}
+
+
+def _load_ark_video() -> MediaProvider:
+    # 延迟导入：不用真实视频厂商时，模块级 import 不该有副作用。
+    from .ark_seedance import ArkSeedanceProvider
+
+    return ArkSeedanceProvider()
+
+
+#: 视频注册表：键是 `MEDIA_VIDEO_PROVIDER` 的取值。
+#: 与图片**分开两张表**——换图片厂商不该顺带把视频也换掉（反之亦然）。
+VIDEO_PROVIDERS = {
+    "fixture": FixtureVideoProvider,
+    "ark": _load_ark_video,
 }
 
 
@@ -61,5 +77,33 @@ def build_image_provider() -> MediaProvider:
     return _build(settings.image_provider, settings.allow_paid)
 
 
+@lru_cache(maxsize=4)
+def _build_video(name: str, allow_paid: bool) -> MediaProvider:
+    factory = VIDEO_PROVIDERS.get(name)
+    if factory is None:
+        raise MediaError(
+            f"未知的视频 provider「{name}」，可选：{'、'.join(sorted(VIDEO_PROVIDERS))}",
+            category="invalid_request",
+            retryable=False,
+            submitted=False,
+        )
+    # 与图片同一道闸门：`allow_paid=False` 时只允许离线实现。
+    if not allow_paid and name not in OFFLINE_PROVIDERS:
+        raise MediaError(
+            f"MEDIA_ALLOW_PAID 未开启，拒绝调用付费视频厂商「{name}」",
+            category="invalid_request",
+            retryable=False,
+            submitted=False,
+            detail="MEDIA_ALLOW_PAID is false",
+        )
+    return factory()
+
+
+def build_video_provider() -> MediaProvider:
+    """按 `MEDIA_VIDEO_PROVIDER` 装配视频 provider（带缓存）。"""
+    return _build_video(settings.video_provider, settings.allow_paid)
+
+
 def clear_provider_cache() -> None:
     _build.cache_clear()
+    _build_video.cache_clear()
