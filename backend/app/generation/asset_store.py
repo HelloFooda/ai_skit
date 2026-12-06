@@ -19,14 +19,17 @@ assets/<小说名>/章节/<章节标题>/...
   清单不存正文，只存路径与 hash。手工改文件仍生效，清单只是索引。
 - **清单记状态**：`assets/<小说名>/_manifest.json` 记每条提示词的 `id / img_id /
   category / asset_name / path / status / body_hash / updated_at`，让前端能列出、筛选、
-  知道哪条被人工改过、哪条已定稿。
+  知道哪条被人工改过。
 
-## 稳定 id 与三态
+## 稳定 id 与两态
 
 - `id = img-<category>-<hash8>`，`hash8 = sha1(f"{category}:{asset_name}")[:8]`。
   资产顺序变化不会让编辑挂错条目；`img_id`（`IMG-CHAR-001`）只做展示标签。
-- `draft → edited → approved`：`archive.py` 对 draft 覆盖、对 edited/approved 跳过并写
-  `.generated.md` 对照副本；`approve` 只能从 edited 迁移，`regenerate` 用对照副本回到 draft。
+- `draft → edited`：`archive.py` 对 draft 覆盖、对 edited 跳过并写 `.generated.md` 对照副本；
+  `regenerate` 用对照副本回到 draft。
+- **没有 `approved`**：定稿已取消。它原先唯一独立的作用就是「归档不覆盖」，而 `edited`
+  做的是同一件事（`archive.py` 里两个状态走同一分支）。用户的「完成度」不再由人手工声明，
+  改由事实推导：条目出过图 = 完成，章节全部分镜都出过片 = 完成（`api/assets.py`）。
 
 ## 路径安全
 
@@ -59,6 +62,18 @@ from ..core.schemas import (
 
 MANIFEST_NAME = "_manifest.json"
 GENERATED_SUFFIX = ".generated"
+#: 允许**人工编辑**的章节文档白名单（相对 `章节/<章节标题>/`）。
+#:
+#: 只收 `分镜.md` / `角色站位.md`：这两份是创作文档、没有结构校验，人工改就是改主文件。
+#: `视频提示词.md` **不在**这里——它有结构校验（`video_prompts.validate_video_body`）、
+#: 保存后要置 `edited` 并刷新清单 hash，走 `PUT /api/assets/video-prompts/{id}`；
+#: 若从本文档接口写它，清单里的 status / body_hash / items 会全部停在旧值，
+#: 「已编辑不覆盖主文件」的保护也当场失效。所以这里显式拒绝并指向专用接口。
+EDITABLE_CHAPTER_DOCS = frozenset({"分镜.md", "角色站位.md"})
+#: 有专用接口的章节文档：从本文档接口写它会绕过结构校验与清单状态，所以显式拒绝并指路。
+VIDEO_PROMPT_DOC = "视频提示词.md"
+#: 单份章节文档的长度上限。分镜/站位是长文档（实测一份分镜约 10KB），给足余量。
+MAX_DOCUMENT_CHARS = 200_000
 #: 回收站目录（在 asset_root 根、跨小说一份）。删除一律移到这里而不是直接抹掉：
 #: AGENTS.md 的纪律是「可归档、不可静默清理」，删除是最容易误操作的动作，
 #: 必须留一条从磁盘找回的路。用户确认无用后可自行清空该目录。
@@ -86,7 +101,7 @@ class InvalidPrompt(ValueError):
 
 
 class InvalidTransition(ValueError):
-    """状态迁移非法（如 draft 直接 approve）。"""
+    """状态迁移非法（如对不存在的条目执行 regenerate）。"""
 
 
 def utc_now() -> str:
@@ -196,7 +211,7 @@ def list_novels(root: str | Path | None = None) -> list[NovelAssetSummary]:
         chapters = _count_chapters(base, child.name)
         if not manifest.entries and not chapters:
             continue
-        counts: dict[str, int] = {"draft": 0, "edited": 0, "approved": 0}
+        counts: dict[str, int] = {"draft": 0, "edited": 0}
         for entry in manifest.entries:
             counts[entry.status] = counts.get(entry.status, 0) + 1
         summaries.append(
@@ -207,7 +222,6 @@ def list_novels(root: str | Path | None = None) -> list[NovelAssetSummary]:
                 entries=len(manifest.entries),
                 draft=counts.get("draft", 0),
                 edited=counts.get("edited", 0),
-                approved=counts.get("approved", 0),
                 chapters=chapters,
             )
         )
@@ -215,26 +229,51 @@ def list_novels(root: str | Path | None = None) -> list[NovelAssetSummary]:
 
 
 def list_prompts(root: str | Path | None, novel: str) -> list[PromptEntry]:
+    """清单条目 + 「是否已出图」事实位。
+
+    `has_image` 从 `manifest.images[]` 推导，不是人工声明——这就是取代「定稿」的东西：
+    用户要看的是「这条做完了没有」，而「做完」在出图这条链路上有唯一客观答案：
+    出过图就是做完了。原先的 `approved` 是人按一次按钮声明「我认可」，与事实无关。
+    """
     manifest = load_manifest(root, novel)
-    return sorted(manifest.entries, key=lambda e: (e.category, e.asset_name))
+    imaged = {item.prompt_id for item in manifest.images}
+    entries = [
+        entry.model_copy(update={"has_image": entry.id in imaged}) for entry in manifest.entries
+    ]
+    return sorted(entries, key=lambda e: (e.category, e.asset_name))
 
 
 def _chapter_sort_key(name: str) -> tuple[int, int, str]:
-    """章节排序：先按标题里的数字（第1章 < 第2章 < 第10章），没有数字的排后面按名。"""
-    match = re.search(r"\d+", name)
-    return (0, int(match.group(0)), name) if match else (1, 0, name)
+    """章节排序：委托 `chapter_titles.chapter_sort_key`。
+
+    旧实现只认阿拉伯数字（`re.search(r"\\d+")`），而磁盘上的章节是中文数字
+    （`第一章/`），结果是 `序章` / `楔子` 落到最后一档、排在 `第10章` 之后，
+    第二章排到第三章后面。委托出去后中文/阿拉伯都能排，且前置节（序章/楔子）
+    永远最前、收尾节（终章/尾声）永远最后。
+
+    延迟导入：`chapter_titles` 目前不 import `asset_store`，顶层导入也不会循环，
+    但延迟一下更保险——将来谁在这两个模块间加依赖都不会炸。
+    """
+    from .chapter_titles import chapter_sort_key
+
+    return chapter_sort_key(name)
 
 
 def list_chapters(root: str | Path | None, novel: str) -> list[ChapterEntry]:
     """列出 `章节/<章节标题>/` 下的全部文档。
 
-    章节不进清单（没有 `IMG-...` 编号、没有三态），所以直接读磁盘目录。只认 `章节/`
+    章节不进清单（没有 `IMG-...` 编号、没有三态），文档列表直接读磁盘目录。只认 `章节/`
     这一层固定目录下的直接子目录，非目录与隐藏项跳过。
+
+    但「本章出完片没有」这个事实要从清单推导（`_chapter_video_progress`）：章节自己
+    不存状态，完成度由 `video_prompts[]` 的目标条目与 `videos[]` 的成片交叉比对得出。
     """
     base = novel_dir(root, novel)
     chapter_root = base / CHAPTER_DIR
     if not chapter_root.is_dir():
         return []
+    # 章节本身不在清单里，但「出了多少片」的事实只存在于清单的 video_prompts[] / videos[]
+    manifest = load_manifest(root, novel)
     entries: list[ChapterEntry] = []
     for child in sorted(chapter_root.iterdir(), key=lambda p: _chapter_sort_key(p.name)):
         if not child.is_dir() or child.name.startswith("."):
@@ -251,14 +290,58 @@ def list_chapters(root: str | Path | None, novel: str) -> list[ChapterEntry]:
                     updated_at=_utc_from(doc.stat().st_mtime),
                 )
             )
+        total, done = _chapter_video_progress(manifest, child.name)
         entries.append(
-            ChapterEntry(title=child.name, path=f"{CHAPTER_DIR}/{child.name}", docs=docs)
+            ChapterEntry(
+                title=child.name,
+                path=f"{CHAPTER_DIR}/{child.name}",
+                docs=docs,
+                video_total=total,
+                video_done=done,
+                videos_complete=total > 0 and done >= total,
+            )
         )
     return entries
 
 
+def _chapter_video_progress(manifest: AssetManifest, chapter: str) -> tuple[int, int]:
+    """本章「该出多少条片 / 已出多少条」。
+
+    统计口径是**投产条目**，不是分镜数：碎片镜（<4s）不能独立投产，只能随 `GROUP-...`
+    合生（`video_service.preview` 会明确拒绝并指出它属于哪个组）。所以被组吸收的
+    `MOTION-...` 不计入分母——否则一条都出不了的碎片镜会让整章永远显示「未完成」。
+
+    分母取《视频提示词.md》的 `items[]`（已排除组成员），分子是其中在
+    `manifest.videos[]` 里已有成片的条目数。没有视频提示词 = 0/0，不算完成。
+
+    判「被组吸收」只看 `item.group_id` 是否为空，**不能**拿 `item.id` 去和组的 id 集合比：
+    `group_id` 存的是 `GROUP-EP001-01` 这种组号，`item.id` 是 `MOTION-EP001-008`，
+    两者永不相等——那样写等于把全部碎片镜都算成投产目标（实测 19 条全算，实际 12 条）。
+    """
+    entries = [
+        item for item in manifest.video_prompts if item.chapter == chapter and item.items
+    ]
+    if not entries:
+        return 0, 0
+    # 一章只应有一份《视频提示词.md》；多份时并集统计，宁可少报完成也不误报
+    targets = {
+        item.id
+        for entry in entries
+        for item in entry.items
+        if item.kind == "GROUP" or not item.group_id
+    }
+    if not targets:
+        return 0, 0
+    # 成片也要按章收窄：`MOTION-EP001-001` 是章内编号，第2章同名条目不能给第1章充数（B-16）
+    produced = {video.entry_id for video in manifest.videos if video.chapter == chapter}
+    return len(targets), len(targets & produced)
+
+
 def read_document(root: str | Path | None, novel: str, path: str) -> AssetDocument:
-    """读小说目录下任意一份归档 Markdown（章节文档只读；提示词走 `read_prompt`）。
+    """读小说目录下任意一份归档 Markdown（提示词正文走 `read_prompt`）。
+
+    章节文档可人工编辑，但读接口仍只负责读：保存走 `save_document`（仅
+    `分镜.md` / `角色站位.md`）或视频提示词专用接口。
 
     路径安全：解析后必须仍在小说目录内，且只接受 `.md`，禁止借 `..` 跳出。
     """
@@ -278,6 +361,76 @@ def read_document(root: str | Path | None, novel: str, path: str) -> AssetDocume
         name=target.name,
         body=target.read_text(encoding="utf-8"),
     )
+
+
+def _chapter_doc_target(base: Path, path: str) -> tuple[Path, str]:
+    """章节文档路径校验：必须是 `章节/<章节标题>/<白名单文档>`，解析后仍在小说目录内。
+
+    返回 `(绝对路径, 归一化相对路径)`。**相对路径由解析结果反推**，不是原样回传用户
+    传来的串——`章节/第一章/../第一章/分镜.md` 这种写法能过 resolve 校验，但回告里
+    留着它会让前端把草稿挂到另一个 key 上。
+    """
+    relative = str(path or "").replace("\\", "/").strip("/")
+    if not relative:
+        raise AssetNotFound("文档路径不能为空")
+    target = (base / relative).resolve()
+    if base not in target.parents:
+        raise AssetNotFound(f"文档路径越界：{path}")
+    if target.suffix.lower() != ".md":
+        raise AssetNotFound(f"只允许编辑 Markdown 文档：{path}")
+    # 归一化：拿解析后的真实位置反推相对路径，挡住 `a/../b` 这类别名
+    normalized = target.relative_to(base).as_posix()
+    segments = normalized.split("/")
+    if len(segments) != 3 or segments[0] != CHAPTER_DIR:
+        raise AssetNotFound(f"只允许编辑章节文档（{CHAPTER_DIR}/<章节标题>/<文档>）：{path}")
+    if segments[2] not in EDITABLE_CHAPTER_DOCS:
+        if segments[2] == VIDEO_PROMPT_DOC:
+            raise AssetNotFound(
+                f"《{segments[2]}》不支持从文档接口保存；"
+                "视频提示词请走 PUT /api/assets/video-prompts/{id}"
+                "（需结构校验与状态置 edited）"
+            )
+        raise AssetNotFound(
+            f"《{segments[2]}》不支持人工编辑；"
+            f"章节文档只允许保存 {' / '.join(sorted(EDITABLE_CHAPTER_DOCS))}"
+        )
+    return target, normalized
+
+
+def save_document(root: str | Path | None, novel: str, path: str, text: str) -> AssetDocument:
+    """人工保存章节文档：**直接改主文件**，不做 `.generated.md` 对照副本。
+
+    ## 与归档层的区别（语义必须分开）
+
+    `archive.write_chapter_doc` 保护的是「重跑生成不覆盖已有内容」：文件存在且内容不同
+    时主文件不动、另写 `.generated.md`。那是**模板产物 vs 已有内容**的冲突处理。
+
+    这里是**人明确按了保存**：用户就是要改这份主文件。走归档那条规则会把用户的编辑
+    写进 `.generated.md`、主文件纹丝不动——保存按钮看起来生效了、实际没改，这是最糟
+    的一种失败。所以人工保存**不复用**归档写入函数、也不掺 `.generated.md` 逻辑，
+    只做：路径安全校验 → 原子写主文件。
+
+    章节不进 `_manifest.json`，所以没有 status / hash 要同步（`章节/` 的完成度由成片
+    事实推导，与正文无关）。`视频提示词.md` 不在白名单里，它有清单状态要走专用接口。
+
+    ## 失败语义
+
+    路径越界 / 非 `.md` / 非章节文档 / 视频提示词 → `AssetNotFound`（400）；
+    正文为空 → `InvalidPrompt`（400）；目标文件不存在 → `AssetNotFound`（400）。
+    **不新建文件**：章节文档只能编辑已存在的，凭空造一份 `分镜.md` 会让归档层把它
+    当成「已有内容」保护起来，之后重跑生成再也写不进去。
+    """
+    base = novel_dir(root, novel)
+    target, normalized = _chapter_doc_target(base, path)
+    body = str(text or "").strip()
+    if not body:
+        raise InvalidPrompt("章节文档正文不能为空")
+    if len(body) > MAX_DOCUMENT_CHARS:
+        raise InvalidPrompt(f"章节文档超过 {MAX_DOCUMENT_CHARS} 字符上限")
+    if not target.is_file():
+        raise AssetNotFound(f"文档不存在，不能保存：{normalized}")
+    _atomic_write(target, body)
+    return AssetDocument(path=normalized, name=target.name, body=body)
 
 
 def _count_chapters(root: str | Path | None, novel: str) -> int:
@@ -344,7 +497,7 @@ def validate_body(text: str) -> str:
 
 
 def save_prompt(root: str | Path | None, prompt_id: str, text: str) -> PromptDetail:
-    """保存编辑：校验结构、原子写回、状态置 edited、刷新 hash。approved 也允许改，改后回 edited。"""
+    """保存编辑：校验结构、原子写回、状态置 edited、刷新 hash。"""
     body = validate_body(text)
     novel, manifest, entry = _find_entry(root, prompt_id)
     path = _resolve_entry_path(root, novel, entry)
@@ -354,17 +507,6 @@ def save_prompt(root: str | Path | None, prompt_id: str, text: str) -> PromptDet
     entry.updated_at = utc_now()
     save_manifest(root, novel, manifest)
     return PromptDetail(**entry.model_dump(), body=body, generated_body="")
-
-
-def approve_prompt(root: str | Path | None, prompt_id: str) -> PromptDetail:
-    """定稿：只允许 edited → approved；draft 必须先保存编辑。"""
-    novel, manifest, entry = _find_entry(root, prompt_id)
-    if entry.status != "edited":
-        raise InvalidTransition(f"只有 edited 状态可定稿，当前为 {entry.status}")
-    entry.status = "approved"
-    entry.updated_at = utc_now()
-    save_manifest(root, novel, manifest)
-    return read_prompt(root, prompt_id)
 
 
 def regenerate_prompt(root: str | Path | None, prompt_id: str) -> PromptDetail:
