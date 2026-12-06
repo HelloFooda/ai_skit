@@ -52,6 +52,8 @@ const novelPickOpen = ref(false);
 const novelQuery = ref("");
 /** 新建态：这一行换成输入框。默认新建（与原来的「未归档小说」默认一致）。 */
 const novelCreating = ref(true);
+/** 用户是否动过书名输入框：用于「没填」的红框提示，避免页面加载即报错 */
+const novelTouched = ref(false);
 /** 浮层里高亮的行号（键盘 ↑↓ 用）；-1 = 没高亮 */
 const novelActive = ref(-1);
 
@@ -419,9 +421,15 @@ watch(novelQuery, () => {
   novelActive.value = filteredNovels.value.length ? 0 : -1;
 });
 
-/** 新建态却没输书名：挡在发送前，别落成「未命名小说」目录。 */
+/**
+ * 新建态却没输书名：挡在发送前，别落成「未命名小说」目录。
+ *
+ * **必须带上 `novelTouched`**：新建态是默认状态、书名默认也是空的，只看
+ * 「空了没」会让页面一加载就红着——用户还没动手就被报错，这是误伤。
+ * 只有他打过字又删空、或者真点了发送，才算「缺失」。
+ */
 const novelNameMissing = computed(
-  () => novelCreating.value && !novelTitle.value.trim(),
+  () => novelCreating.value && novelTouched.value && !novelTitle.value.trim(),
 );
 
 const canSendAigc = computed(
@@ -855,6 +863,39 @@ async function switchSession(id: string) {
   } catch (e: unknown) {
     sessionNotice.value = e instanceof Error ? e.message : String(e);
   }
+}
+
+/**
+ * 发送按钮的唯一入口。按钮本身只在 loading 时禁用——内容不合法时**允许点**，
+ * 点了把原因说出来（书名没填 / 这章没填标题 / 没正文）。
+ * 给一个灰着点不动的按钮，用户只能猜为什么发不出去。
+ */
+function onSendClick() {
+  if (loading.value) return;
+  if (!canSend.value) {
+    if (composerMode.value === "chat") {
+      push({ role: "assistant", kind: "text", tone: "error", text: "先写点什么再发。" });
+    } else if (novelNameMissing.value) {
+      novelTouched.value = true;
+      push({ role: "assistant", kind: "text", tone: "error", text: "还没填小说名。" });
+    } else if (untitledCards.value.length) {
+      push({
+        role: "assistant",
+        kind: "text",
+        tone: "error",
+        text: "有章节填了原文但没填标题，补上再发。",
+      });
+    } else {
+      push({
+        role: "assistant",
+        kind: "text",
+        tone: "error",
+        text: "还没收到正文，至少给一章填上内容再发。",
+      });
+    }
+    return;
+  }
+  void send();
 }
 
 /** 切会话/新建前的确认：草稿没发出去就问一句，别默默清掉 */
@@ -1295,6 +1336,7 @@ async function purgeRemovedSession(id: string) {
                   class="novel-new"
                   :class="{ missing: novelNameMissing }"
                   placeholder="输入小说名"
+                  @input="novelTouched = true"
                 />
                 <button class="novel-back" @click="backToPicking">选已有</button>
               </template>
@@ -1430,7 +1472,7 @@ async function purgeRemovedSession(id: string) {
             </span>
             <span class="spacer"></span>
             <button v-if="loading" class="cancel" @click="cancelRun">停止</button>
-            <button class="send" :disabled="loading || !canSend" @click="send">
+            <button class="send" :disabled="loading" @click="onSendClick">
               {{ loading ? (composerMode === "chat" ? "对话中…" : "生成中…") : "发送" }}
             </button>
           </div>
