@@ -391,10 +391,19 @@ export async function generatePackage(req: GenerateRequest): Promise<GenerateRes
 /** 多章编排只放开三种模式；visual_only 依赖单章外部资产表，逐章生成时语义不成立 */
 export type NovelExtractMode = "auto" | "assets_only" | "per_type";
 
+/** 一章的结构化输入：标题只写名字，序号由后端按位置补 */
+export interface ChapterInput {
+  title: string;
+  /** 章节正文，逐字不改 */
+  content: string;
+}
+
 export interface NovelGenerateRequest {
   novel_title: string;
-  /** 若干章的「标题行 + 正文」，标题独占一行、从「第X章」开头 */
-  content: string;
+  /** 结构化章节；非空时后端忽略 content（并在响应 warnings 里说明） */
+  chapters?: ChapterInput[];
+  /** 旧路径：若干章的「标题行 + 正文」，标题独占一行、从「第X章」开头 */
+  content?: string;
   character_hint?: string;
   prop_hint?: string;
   scene_hint?: string;

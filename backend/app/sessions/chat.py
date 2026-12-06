@@ -39,6 +39,7 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware, ToolErrorMiddleware
+from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.tools import tool
 from loguru import logger
 
@@ -241,7 +242,13 @@ def stream_chat(
     try:
         for mode, chunk in agent.stream({"messages": messages}, stream_mode=["messages", "updates"]):
             if mode == "messages":
+                # `stream_mode="messages"` 会从**所有**节点产出 chunk，包括工具节点。
+                # ToolMessage 的 content 是工具返回值（一段 JSON），把它当回复正文推给
+                # 前端会让气泡里出现 `[{"name": "全球死考", ...}]` 这种乱码，而且会
+                # 一并写进落库的助手消息（实测踩到）。所以只收 AIMessage / AIMessageChunk。
                 message = chunk[0] if isinstance(chunk, tuple) else chunk
+                if not isinstance(message, AIMessageChunk | AIMessage):
+                    continue
                 content = getattr(message, "content", "")
                 if isinstance(content, str) and content:
                     collected.append(content)

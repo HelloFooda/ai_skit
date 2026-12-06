@@ -1,20 +1,36 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
+import AppShell from "./AppShell.vue";
 import AssetLibrary from "./AssetLibrary.vue";
 import ChapterAssetDrawer from "./ChapterAssetDrawer.vue";
 import ResultView from "./ResultView.vue";
+import TrashView from "./TrashView.vue";
 import {
+  appendSessionMessage,
+  chatStream,
+  createSession,
+  deleteSession,
   generateNovelStream,
+  getSession,
   listAssetNovels,
+  listAssetTrash,
+  listSessions,
   listSkills,
+  purgeSession,
+  restoreSession,
+  type ChatHandlers,
   type NovelAssetSummary,
   type NovelExtractMode,
   type NovelGenerateResponse,
+  type SessionDetail,
+  type SessionMessage,
+  type SessionSummary,
   type SkillInfo,
+  type TrashItem,
 } from "./api";
 import { theme, toggleTheme } from "./theme";
 
-const tab = ref<"generate" | "library">("generate");
+const tab = ref<"generate" | "library" | "trash">("generate");
 const novelTitle = ref("测试小说");
 const content = ref("");
 
@@ -122,9 +138,24 @@ function onThreadScroll() {
   activeNodeId.value = current;
 }
 
+/**
+ * 滚到某条提问。
+ *
+ * 不用 `scrollIntoView`：它连带滚外层容器，偏移量不受控（消息会贴在顶部）；
+ * 而且 `behavior: "smooth"` 在低性能/无头环境里可能根本不推进——实测点了没反应。
+ * 改成手算偏移直接设 scrollTop，留 12px 空隙。
+ */
 function scrollToNode(id: number) {
   activeNodeId.value = id;
-  document.getElementById(msgDomId(id))?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const container = threadEl.value;
+  const node = document.getElementById(msgDomId(id));
+  if (!container || !node) return;
+  const top =
+    node.getBoundingClientRect().top -
+    container.getBoundingClientRect().top +
+    container.scrollTop -
+    12;
+  container.scrollTop = Math.max(0, top);
 }
 
 /** 对话页资产抽屉：记录是哪条生成结果打开的，以及停在哪一章 */
@@ -173,6 +204,7 @@ onMounted(async () => {
   // 窄屏默认收起节点条，展开时作为浮层覆盖，不挤压对话正文
   railCollapsed.value = window.innerWidth < 1320;
   void loadNovelOptions(true);
+  void loadSessions();
   try {
     const res = await listSkills();
     skillOptions.value = [...res.skills].sort((a, b) => {
@@ -215,6 +247,66 @@ function advance(steps: Step[], text: string) {
   scrollToBottom();
 }
 
+// ---------------------------------------------------------------- 双模式输入
+/**
+ * 输入框两种模式：
+ *
+ * - `chat`：自由对话。问的是「资产库里有什么 / 这段剧情怎么样」，答的是自然语言，
+ *   由 `POST /api/sessions/{id}/chat` 走只读工具链。
+ * - `aigc`：AIGC 制作。产出五类结构化产物，走 `generate-novel` 链路。
+ *
+ * 模式是**每条消息的属性**（存进 `mode` 字段），不是会话属性——一个会话里可以
+ * 既有问答又有生成，历史回看时才分得清哪条是什么。
+ */
+type ComposerMode = "chat" | "aigc";
+const composerMode = ref<ComposerMode>(
+  (localStorage.getItem("composer-mode") as ComposerMode) || "aigc",
+);
+watch(composerMode, (value) => localStorage.setItem("composer-mode", value));
+
+/** 章节卡片：标题与正文分开，序号由数组位置决定，用户不用手打「第X章」 */
+interface ChapterCard {
+  key: number;
+  title: string;
+  content: string;
+}
+let chapterSeq = 0;
+const chapterCards = ref<ChapterCard[]>([{ key: ++chapterSeq, title: "", content: "" }]);
+/** 自由对话的草稿，与章节卡片各自独立，切模式互不清空 */
+const chatDraft = ref("");
+
+function addChapter() {
+  chapterCards.value.push({ key: ++chapterSeq, title: "", content: "" });
+}
+
+function removeChapter(key: number) {
+  // 至少留一张：删到空会让输入区变成一片空白，用户不知道下一步该点什么
+  if (chapterCards.value.length <= 1) return;
+  chapterCards.value = chapterCards.value.filter((card) => card.key !== key);
+}
+
+/** 提交用的章节列表：丢掉全空的卡片（用户点了几次「+」又没填） */
+function chaptersPayload(): { title: string; content: string }[] {
+  return chapterCards.value
+    .filter((card) => card.content.trim())
+    .map((card) => ({ title: card.title.trim(), content: card.content }));
+}
+
+const canSendAigc = computed(() => chaptersPayload().length > 0);
+const canSendChat = computed(() => chatDraft.value.trim().length > 0);
+const canSend = computed(() =>
+  composerMode.value === "chat" ? canSendChat.value : canSendAigc.value,
+);
+
+/** 发送后清空输入：章节卡片回到一张空卡，对话草稿清空 */
+function resetComposer() {
+  if (composerMode.value === "chat") {
+    chatDraft.value = "";
+  } else {
+    chapterCards.value = [{ key: ++chapterSeq, title: "", content: "" }];
+  }
+}
+
 function onKeydown(e: KeyboardEvent) {
   // 正文是多行原文，回车用于换行；发送走 Cmd/Ctrl + Enter
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -223,22 +315,99 @@ function onKeydown(e: KeyboardEvent) {
   }
 }
 
+/** 发送入口：按当前模式分派。 */
 async function send() {
   if (loading.value) return;
-  const raw = content.value.trim();
-  const title = novelTitle.value.trim() || "未命名小说";
-  if (!raw) {
-    push({ role: "assistant", kind: "text", tone: "error", text: "还没收到正文，把章节原文贴进来再发。" });
+  if (composerMode.value === "chat") await sendChat();
+  else await sendAigc();
+}
+
+/**
+ * 懒创建会话：点「+ 新建会话」只清空视图、不发请求；第一条消息发出时才建文件。
+ *
+ * 否则用户每点一次「+」就在磁盘上多一个空会话，列表很快被占满。
+ */
+async function ensureSession(): Promise<string> {
+  if (activeSessionId.value) return activeSessionId.value;
+  const created = await createSession();
+  activeSessionId.value = created.id;
+  await loadSessions();
+  return created.id;
+}
+
+/** 自由对话：SSE 逐字追加，结束后由后端落库。 */
+async function sendChat() {
+  const text = chatDraft.value.trim();
+  if (!text) return;
+
+  push({ role: "user", kind: "text", text, meta: "自由对话" });
+  const reply = push({ role: "assistant", kind: "text", text: "" });
+  chatDraft.value = "";
+
+  loading.value = true;
+  const controller = new AbortController();
+  abortController.value = controller;
+
+  const handlers: ChatHandlers = {
+    signal: controller.signal,
+    onDelta: (chunk) => {
+      reply.text = (reply.text ?? "") + chunk;
+      scrollToBottom();
+    },
+    onTool: (_name, summary) => {
+      // 工具调用只作为一行提示，不混进回复正文
+      reply.meta = summary;
+    },
+    onDone: (full) => {
+      if (full) reply.text = full;
+      scrollToBottom();
+    },
+    onError: (message) => {
+      reply.tone = "error";
+      reply.text = `对话失败：${message}`;
+    },
+  };
+
+  try {
+    const sid = await ensureSession();
+    await chatStream(sid, text, handlers);
+    await loadSessions();
+  } catch (e: unknown) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      reply.text = `${reply.text ?? ""}\n（已停止）`;
+    } else {
+      reply.tone = "error";
+      reply.text = `请求失败：${e instanceof Error ? e.message : String(e)}`;
+    }
+  } finally {
+    loading.value = false;
+    abortController.value = null;
+    scrollToBottom();
+  }
+}
+
+/** AIGC 制作：结构化章节 → 生成链路 → 五类产物。 */
+async function sendAigc() {
+  const chapters = chaptersPayload();
+  if (!chapters.length) {
+    push({
+      role: "assistant",
+      kind: "text",
+      tone: "error",
+      text: "还没收到正文，至少给一章填上内容再发。",
+    });
     return;
   }
+  const title = novelTitle.value.trim() || "未命名小说";
+  const totalChars = chapters.reduce((sum, chapter) => sum + chapter.content.length, 0);
 
   push({
     role: "user",
     kind: "text",
-    text: raw,
-    meta: `《${title}》 · ${raw.length} 字`,
+    text: chapters.map((chapter, i) => `${i + 1}. ${chapter.title || "（未命名）"}`).join("\n"),
+    meta: `《${title}》 · ${chapters.length} 章 · ${totalChars} 字`,
   });
-  content.value = "";
+  resetComposer();
 
   const stepMsg = push({ role: "assistant", kind: "steps", steps: [] });
   const steps = stepMsg.steps!;
@@ -248,10 +417,26 @@ async function send() {
   let finished = false;
 
   try {
+    const sid = await ensureSession();
+    // 先把用户提问落库（只存标题与字数摘要，正文不进会话文件）
+    void appendSessionMessage(sid, {
+      role: "user",
+      kind: "text",
+      mode: "aigc",
+      content: `《${title}》 ${chapters.length} 章`,
+      meta: {
+        novel_title: title,
+        chapters: chapters.map((chapter) => ({
+          title: chapter.title,
+          chars: chapter.content.length,
+        })),
+      },
+    }).catch(() => undefined);
+
     await generateNovelStream(
       {
         novel_title: title,
-        content: raw,
+        chapters,
         character_hint: characterHint.value,
         prop_hint: propHint.value,
         scene_hint: sceneHint.value,
@@ -275,6 +460,27 @@ async function send() {
             dur: targetDuration.value,
             maxG: maxGroups.value,
           });
+          // 结果只落指针：小说名 + 章数 + 计数，不存五类产物正文
+          void appendSessionMessage(sid, {
+            role: "assistant",
+            kind: "result",
+            mode: "aigc",
+            content: "",
+            meta: {
+              novel_title: result.novel_title,
+              run_id: result.run_id,
+              chapters: result.chapters.map((chapter) => ({
+                title: chapter.title,
+                chars: chapter.text_chars,
+              })),
+              counts: {
+                characters: result.total_characters,
+                props: result.total_props,
+                scenes: result.total_scenes,
+                storyboards: result.total_storyboards,
+              },
+            },
+          }).then(() => loadSessions()).catch(() => undefined);
         },
         onError: (message) => {
           finished = true;
@@ -307,6 +513,51 @@ function switchToLibrary() {
   tab.value = "library";
 }
 
+/**
+ * 回收站数量：图标条角标要用，而角标在 App 里，所以由 App 自己拉一次。
+ * 回收站读不到不该阻断主流程，失败就当 0。
+ */
+const trashCount = ref(0);
+/** 回收站列表：图标条角标、二级栏树、主区详情三处共用，所以提到 App 持有 */
+const trashItems = ref<TrashItem[]>([]);
+
+async function refreshTrashCount() {
+  try {
+    trashItems.value = await listAssetTrash();
+    trashCount.value = trashItems.value.length;
+    // 选中的项被彻底删掉后，回落到第一条
+    if (trashSelected.value && !trashItems.value.some((i) => i.name === trashSelected.value)) {
+      trashSelected.value = trashItems.value[0]?.name ?? "";
+    }
+  } catch {
+    trashItems.value = [];
+    trashCount.value = 0;
+  }
+}
+
+function switchToTrash() {
+  tab.value = "trash";
+  void refreshTrashCount();
+}
+
+/** 二级栏里选中的回收站项（目前回收站用主区列表呈现，二级栏只做分组标题） */
+const trashSelected = ref("");
+
+/** 子组件拉到列表后回传，避免 App 与 TrashView 各拉一次造成闪烁 */
+function onTrashItems(list: TrashItem[]) {
+  trashItems.value = list;
+  trashCount.value = list.length;
+  if (trashSelected.value && !list.some((i) => i.name === trashSelected.value)) {
+    trashSelected.value = list[0]?.name ?? "";
+  }
+}
+
+/** 回收站恢复了东西：可能涉及任意一本小说，资产库与下拉候选都要刷新 */
+function onTrashRestored(_novel: string) {
+  void refreshTrashCount();
+  void loadNovelOptions();
+}
+
 function goGenerate() {
   tab.value = "generate";
   /*
@@ -322,37 +573,243 @@ function goGenerate() {
 function onNovelRemoved() {
   void loadNovelOptions();
 }
+
+// ---------------------------------------------------------------- 三栏外壳
+/**
+ * 图标导航项。回收站是一级入口，与对话/资产库平级——它是跨小说、跨条目的
+ * 全局视图（`assets/_trash/` 在小说目录之外），塞进资产库内部在语义上就是错的：
+ * 删掉整本小说后，资产库里已经没有那本书，可回收站还要能看到它。
+ */
+const railItems = computed(() => [
+  { key: "chat", label: "对话 · 生成" },
+  { key: "library", label: "资产库" },
+  { key: "trash", label: "回收站", badge: trashCount.value || undefined },
+]);
+
+function onNavigate(view: string) {
+  if (view === "chat") goGenerate();
+  else if (view === "library") switchToLibrary();
+  else if (view === "trash") switchToTrash();
+}
+
+// ---------------------------------------------------------------- 会话列表
+/**
+ * 会话列表：数据来自 `GET /api/sessions`，分组逻辑按「今天 / 昨天 / 更早」。
+ *
+ * 后端只返回索引行（标题、章数、更新时间），**不读会话正文**——列表要快，
+ * 正文在点开时才按 id 拉。章数由后端从 `result` 消息的 `meta.chapters` 累加，
+ * 不是生成次数（旧实现取 `kind === "result"` 的条数，一次三章会显示「1 章」）。
+ */
+const activeSessionId = ref<string | null>(null);
+const sessions = ref<SessionSummary[]>([]);
+const deletedSessions = ref<SessionSummary[]>([]);
+const sessionNotice = ref("");
+
+async function loadSessions() {
+  try {
+    const [alive, gone] = await Promise.all([listSessions(), listSessions(true)]);
+    sessions.value = alive;
+    deletedSessions.value = gone;
+    sessionNotice.value = "";
+  } catch (e: unknown) {
+    sessionNotice.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** 更新时间 → 毫秒。后端给的是 UTC ISO，`Date.parse` 直接认。 */
+function sessionTime(item: SessionSummary): number {
+  return Date.parse(item.updated_at || item.created_at) || 0;
+}
+
+/** 按「今天 / 昨天 / 更早」分组，组内按更新时间倒序 */
+const sessionGroups = computed(() => {
+  const today: SessionSummary[] = [];
+  const yesterday: SessionSummary[] = [];
+  const earlier: SessionSummary[] = [];
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86400000;
+
+  for (const item of [...sessions.value].sort((a, b) => sessionTime(b) - sessionTime(a))) {
+    const at = sessionTime(item);
+    if (at >= startOfToday) today.push(item);
+    else if (at >= startOfYesterday) yesterday.push(item);
+    else earlier.push(item);
+  }
+
+  return [
+    { label: "今天", items: today },
+    { label: "昨天", items: yesterday },
+    { label: "更早", items: earlier },
+  ].filter((group) => group.items.length);
+});
+
+/** 会话消息 → 对话气泡。历史回看时 `result` 只有指针，渲染成摘要卡。 */
+function messageToMsg(message: SessionMessage): Omit<Msg, "id"> {
+  if (message.kind === "result") {
+    const meta = message.meta as {
+      novel_title?: string;
+      chapters?: unknown[];
+      counts?: Record<string, number>;
+    };
+    const chapterCount = Array.isArray(meta.chapters) ? meta.chapters.length : 0;
+    const counts = meta.counts ?? {};
+    const summary = [
+      `角色 ${counts.characters ?? 0}`,
+      `道具 ${counts.props ?? 0}`,
+      `场景 ${counts.scenes ?? 0}`,
+      `分镜 ${counts.storyboards ?? 0}`,
+    ].join(" · ");
+    return {
+      role: "assistant",
+      kind: "text",
+      text: `已生成《${meta.novel_title ?? "未命名"}》${chapterCount} 章（${summary}）。\n结果已归档，去资产库查看与编辑。`,
+      meta: "历史记录 · 只存指针",
+    };
+  }
+  if (message.kind === "error") {
+    return { role: "assistant", kind: "text", tone: "error", text: message.content };
+  }
+  return {
+    role: message.role,
+    kind: "text",
+    text: message.content,
+    meta: message.mode === "aigc" ? "AIGC 制作" : undefined,
+  };
+}
+
+const sessionDirty = ref(false);
+
+/** 切到某个会话：拉详情、把消息铺进对话区。有未发送草稿时先确认。 */
+async function switchSession(id: string) {
+  if (id === activeSessionId.value) return;
+  if (!confirmLeaveComposer()) return;
+  try {
+    const detail = await getSession(id);
+    activeSessionId.value = id;
+    messages.value = [
+      {
+        id: ++seq,
+        role: "assistant",
+        kind: "text",
+        text: "这是历史会话。生成结果只存了索引，正文请到资产库查看。",
+      },
+      ...detail.messages.map((message) => ({ ...messageToMsg(message), id: ++seq })),
+    ];
+    sessionDirty.value = false;
+    await nextTick();
+    scrollToBottom();
+  } catch (e: unknown) {
+    sessionNotice.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** 切会话/新建前的确认：草稿没发出去就问一句，别默默清掉 */
+function confirmLeaveComposer(): boolean {
+  const hasDraft = canSend.value;
+  if (!hasDraft) return true;
+  return window.confirm("当前输入框里有未发送的内容，切换会话会清空它。继续？");
+}
+
+/** 新建会话：只清空视图，**不发请求**——第一条消息发出时才真正建文件 */
+function newSession() {
+  if (!confirmLeaveComposer()) return;
+  messages.value = [
+    {
+      id: ++seq,
+      role: "assistant",
+      kind: "text",
+      text:
+        "把小说名和章节原文发给我，我按章节逐章出五类描述（角色 / 道具 / 场景 / 站位 / 分镜）。\n" +
+        "也可以切到「自由对话」问关于已生成内容的问题。",
+    },
+  ];
+  activeSessionId.value = null;
+  resetComposer();
+  sessionDirty.value = false;
+  scrollToBottom();
+}
+
+/** 删除会话：移入回收站，可恢复 */
+async function removeSession(id: string) {
+  if (!window.confirm("移入回收站，可恢复。继续？")) return;
+  try {
+    await deleteSession(id);
+    if (activeSessionId.value === id) newSession();
+    await loadSessions();
+  } catch (e: unknown) {
+    sessionNotice.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function undoRemoveSession(id: string) {
+  try {
+    await restoreSession(id);
+    await loadSessions();
+  } catch (e: unknown) {
+    sessionNotice.value = e instanceof Error ? e.message : String(e);
+  }
+}
+
+async function purgeRemovedSession(id: string) {
+  if (!window.confirm("从磁盘永久删除、无法恢复。继续？")) return;
+  try {
+    await purgeSession(id);
+    await loadSessions();
+  } catch (e: unknown) {
+    sessionNotice.value = e instanceof Error ? e.message : String(e);
+  }
+}
 </script>
 
 <template>
-  <main class="wrap" :class="{ 'library-mode': tab === 'library' }">
-    <header class="topbar">
-      <div class="brand">
-        <span class="dot"></span>
-        <b>剧集生成</b>
-        <span class="muted small">小说 → 五类描述 → 资产归档</span>
-      </div>
-      <nav class="tabs">
-        <button class="top-tab" :class="{ active: tab === 'generate' }" @click="goGenerate">
-          对话
-        </button>
-        <button class="top-tab" :class="{ active: tab === 'library' }" @click="switchToLibrary">
-          资产库
-        </button>
-      </nav>
+  <!--
+    三栏外壳：图标导航条 / 二级面板 / 主内容区。
+    原来是一个居中容器 + 顶部 tab，宽屏下两侧大片留白；现在铺满全屏。
+  -->
+  <AppShell
+    :active="tab === 'generate' ? 'chat' : tab === 'library' ? 'library' : 'trash'"
+    :side-title="tab === 'generate' ? '会话' : tab === 'library' ? '资产库' : '回收站'"
+    :side-visible="tab === 'generate' || tab === 'trash'"
+    :items="railItems"
+    @navigate="onNavigate"
+  >
+    <template #icon-chat>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path
+          d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-3.8-.9L3 21l1.9-5a8.4 8.4 0 0 1-.9-3.8 8.4 8.4 0 0 1 8.4-8.4h.5a8.4 8.4 0 0 1 8.1 7.7z"
+        />
+      </svg>
+    </template>
+    <template #icon-library>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path
+          d="M3 7.5A1.5 1.5 0 0 1 4.5 6h4l2 2.5h7A1.5 1.5 0 0 1 19 10v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 3 17z"
+        />
+      </svg>
+    </template>
+    <!-- 回收站图标：桶盖 + 桶身，与 mockup 的 data-view="trash" 一致 -->
+    <template #icon-trash>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M4 7h16M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7" />
+        <path d="M6 7l1 12a1.5 1.5 0 0 0 1.5 1.4h7A1.5 1.5 0 0 0 17 19l1-12" />
+      </svg>
+    </template>
+
+    <template #rail-foot>
       <button
-        class="theme-toggle"
-        :title="theme === 'dark' ? '切换到浅色' : '切换到深色'"
+        class="rail-btn"
+        :data-tip="theme === 'dark' ? '切换到浅色' : '切换到深色'"
         :aria-label="theme === 'dark' ? '切换到浅色' : '切换到深色'"
         @click="toggleTheme"
       >
-        <svg v-if="theme === 'dark'" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+        <svg v-if="theme === 'dark'" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
           <path
             fill="currentColor"
             d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.4 5.4 0 0 1-4.4 2.26 5.4 5.4 0 0 1-5.4-5.4c0-1.9.98-3.57 2.46-4.54A9 9 0 0 0 12 3Z"
           />
         </svg>
-        <svg v-else viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+        <svg v-else viewBox="0 0 24 24" width="19" height="19" aria-hidden="true">
           <circle cx="12" cy="12" r="4.2" fill="currentColor" />
           <path
             stroke="currentColor"
@@ -362,9 +819,72 @@ function onNovelRemoved() {
           />
         </svg>
       </button>
-    </header>
+    </template>
 
-    <template v-if="tab === 'generate'">
+    <template #side>
+      <!-- 对话页二级栏：会话列表（持久化在 assets/_sessions/，见 PRD FR-20b） -->
+      <div v-if="tab === 'generate'" class="session-list">
+        <button class="ghost new-session" @click="newSession">+ 新建会话</button>
+
+        <p v-if="!sessions.length && !sessionNotice" class="muted small session-hint">
+          还没有会话。发第一条消息就会自动建一个。
+        </p>
+        <p v-if="sessionNotice" class="muted small session-hint" :title="sessionNotice">
+          会话加载失败
+        </p>
+
+        <div v-for="group in sessionGroups" :key="group.label" class="session-group">
+          <div class="session-group-label">{{ group.label }}</div>
+          <div v-for="s in group.items" :key="s.id" class="session-row">
+            <button
+              class="session-item"
+              :class="{ active: s.id === activeSessionId }"
+              :title="s.title"
+              @click="switchSession(s.id)"
+            >
+              <span class="session-name">{{ s.title }}</span>
+              <span v-if="s.chapters" class="chip">{{ s.chapters }} 章</span>
+            </button>
+            <button class="session-del" title="删除会话" @click.stop="removeSession(s.id)">
+              删
+            </button>
+          </div>
+        </div>
+
+        <!-- 已删除的会话：软删除，可恢复；彻底删除不可恢复 -->
+        <details v-if="deletedSessions.length" class="session-trash">
+          <summary class="session-group-label">已删除（{{ deletedSessions.length }}）</summary>
+          <div v-for="s in deletedSessions" :key="s.id" class="session-row">
+            <span class="session-name deleted" :title="s.title">{{ s.title }}</span>
+            <button class="session-act" @click="undoRemoveSession(s.id)">恢复</button>
+            <button class="session-act danger" @click="purgeRemovedSession(s.id)">彻底删除</button>
+          </div>
+        </details>
+      </div>
+
+      <!--
+        回收站二级栏：按 mockup 列出各项，点一条主区就切到那一条。
+        回收站跨小说，所以这里不分组、直接平铺。
+      -->
+      <div v-else-if="tab === 'trash'" class="trash-side">
+        <div class="session-group-label">删除的记录</div>
+        <p v-if="!trashItems.length" class="muted small session-hint">回收站是空的。</p>
+        <button
+          v-for="item in trashItems"
+          :key="item.name"
+          class="session-item"
+          :class="{ active: item.name === trashSelected }"
+          :title="item.label"
+          @click="trashSelected = item.name"
+        >
+          <span class="session-name">{{ item.label }}</span>
+          <span class="chip">{{ item.files }} 文件</span>
+        </button>
+      </div>
+    </template>
+
+    <template #main>
+      <template v-if="tab === 'generate'">
       <div ref="threadEl" class="thread" @scroll.passive="onThreadScroll">
         <div v-for="m in messages" :id="msgDomId(m.id)" :key="m.id" class="msg" :class="m.role">
           <div v-if="m.role === 'assistant'" class="avatar" aria-hidden="true">AI</div>
@@ -523,55 +1043,136 @@ function onNovelRemoved() {
         </div>
 
         <div class="composer-box">
-          <div class="title-row">
-            <span class="title-label">小说名</span>
-            <select
-              class="novel-pick"
-              :value="novelOptions.some((n) => n.name === novelTitle) ? novelTitle : ''"
-              title="选择已归档小说"
-              @change="onNovelPick"
+          <!-- 模式切换：两种任务的产出形态不同，塞进一个输入框语义会乱 -->
+          <div class="mode-switch">
+            <button
+              :class="{ active: composerMode === 'chat' }"
+              @click="composerMode = 'chat'"
             >
-              <option value="" disabled>
-                {{ novelOptions.length ? "选择已归档…" : "暂无归档" }}
-              </option>
-              <option v-for="n in novelOptions" :key="n.name" :value="n.name">
-                {{ n.title }} · {{ n.entries }} 项
-              </option>
-            </select>
-            <input
-              v-model="novelTitle"
-              class="title-input"
-              placeholder="输入新小说名，或从左侧选已归档"
-            />
-            <span v-if="novelListNotice" class="muted small" :title="novelListNotice">候选加载失败</span>
-            <span v-else-if="novelOptions.length" class="muted small">{{ novelOptions.length }} 本已归档</span>
+              自由对话
+            </button>
+            <button
+              :class="{ active: composerMode === 'aigc' }"
+              @click="composerMode = 'aigc'"
+            >
+              AIGC 制作
+            </button>
           </div>
-          <textarea
-            v-model="content"
-            class="composer-input"
-            rows="3"
-            placeholder="把章节原文贴在这里……&#10;第一章：雨夜来客&#10;正文……"
-            @keydown="onKeydown"
-          ></textarea>
+
+          <!-- 自由对话：一个问题，一个输入框 -->
+          <template v-if="composerMode === 'chat'">
+            <textarea
+              v-model="chatDraft"
+              class="composer-input chat-input"
+              rows="2"
+              placeholder="问点什么……比如「《全球死考》第一章有哪几个角色？」"
+              @keydown="onKeydown"
+            ></textarea>
+          </template>
+
+          <!-- AIGC 制作：小说名 + 逐章卡片（标题与正文分开，序号自动） -->
+          <template v-else>
+            <div class="title-row">
+              <span class="title-label">小说名</span>
+              <select
+                class="novel-pick"
+                :value="novelOptions.some((n) => n.name === novelTitle) ? novelTitle : ''"
+                title="选择已归档小说"
+                @change="onNovelPick"
+              >
+                <option value="" disabled>
+                  {{ novelOptions.length ? "选择已归档…" : "暂无归档" }}
+                </option>
+                <option v-for="n in novelOptions" :key="n.name" :value="n.name">
+                  {{ n.title }} · {{ n.entries }} 项
+                </option>
+              </select>
+              <input
+                v-model="novelTitle"
+                class="title-input"
+                placeholder="输入新小说名，或从左侧选已归档"
+              />
+              <span v-if="novelListNotice" class="muted small" :title="novelListNotice">
+                候选加载失败
+              </span>
+              <span v-else-if="novelOptions.length" class="muted small">
+                {{ novelOptions.length }} 本已归档
+              </span>
+            </div>
+
+            <div class="chapter-cards">
+              <div v-for="(card, i) in chapterCards" :key="card.key" class="chapter-card">
+                <div class="chapter-head">
+                  <span class="chapter-index">第 {{ i + 1 }} 章</span>
+                  <input
+                    v-model="card.title"
+                    class="chapter-title"
+                    placeholder="章节标题，留空则自动编号"
+                  />
+                  <button
+                    class="chapter-remove"
+                    :disabled="chapterCards.length <= 1"
+                    title="删除这一章"
+                    @click="removeChapter(card.key)"
+                  >
+                    ×
+                  </button>
+                </div>
+                <textarea
+                  v-model="card.content"
+                  class="composer-input chapter-body"
+                  rows="3"
+                  placeholder="这一章的原文，逐字粘贴即可"
+                  @keydown="onKeydown"
+                ></textarea>
+              </div>
+              <button class="add-chapter" @click="addChapter">+ 添加章节</button>
+            </div>
+          </template>
+
           <div class="composer-actions">
             <button class="gear" @click="showAdvanced = !showAdvanced">
               {{ showAdvanced ? "收起设置" : "高级设置" }}
             </button>
             <span class="muted small">
-              ⌘/Ctrl + Enter 发送 · 标题以「第X章」开头且独占一行
+              <template v-if="composerMode === 'chat'">⌘/Ctrl + Enter 发送</template>
+              <template v-else>
+                ⌘/Ctrl + Enter 发送 · 标题只需写名字，序号自动补
+              </template>
             </span>
             <span class="spacer"></span>
             <button v-if="loading" class="cancel" @click="cancelRun">停止</button>
-            <button class="send" :disabled="loading || !content.trim()" @click="send">
-              {{ loading ? "生成中…" : "发送" }}
+            <button class="send" :disabled="loading || !canSend" @click="send">
+              {{ loading ? (composerMode === "chat" ? "对话中…" : "生成中…") : "发送" }}
             </button>
           </div>
         </div>
       </div>
-    </template>
+      </template>
 
-    <AssetLibrary v-else :prefer-novel="novelTitle" @novels-changed="onNovelRemoved" />
-  </main>
+      <!--
+        资产库自己渲染「树栏 + 详情」两栏（见 AssetLibrary.vue 的 .library 栅格）：
+        树的选中态、详情正文、出图记录都在同一个组件里，拆开会让状态传递变复杂。
+        外壳在资产库视图隐藏自己的侧栏，避免出现两套树。
+      -->
+      <AssetLibrary
+        v-else-if="tab === 'library'"
+        :prefer-novel="novelTitle"
+        @novels-changed="onNovelRemoved"
+      />
+
+      <!--
+        回收站是一级视图：`assets/_trash/` 在小说目录之外，删掉整本小说后资产库里
+        已经没有那本书，但回收站还要能看到并恢复它——所以它不能塞进资产库内部。
+      -->
+      <TrashView
+        v-else
+        :selected="trashSelected"
+        @items="onTrashItems"
+        @restored="onTrashRestored"
+      />
+    </template>
+  </AppShell>
 
   <ChapterAssetDrawer
     v-if="assetDrawerResult"
@@ -586,86 +1187,13 @@ function onNovelRemoved() {
 </template>
 
 <style scoped>
-.wrap {
-  max-width: 980px;
-  height: 100vh;
-  margin: 0 auto;
-  padding: 0 20px;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  font-family: system-ui, -apple-system, sans-serif;
-  color: var(--fg);
-  background: var(--bg);
-}
-/* 资产库页面按普通文档流滚动，不受对话页的整屏高度约束 */
-.wrap.library-mode {
-  height: auto;
-  min-height: 100vh;
-  display: block;
-  padding-bottom: 48px;
-}
-.topbar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  border-bottom: 1px solid var(--border);
-  padding: 5px 0 0;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  padding-bottom: 8px;
-}
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.tabs {
-  display: flex;
-  gap: 4px;
-}
-.top-tab {
-  padding: 8px 16px;
-  font-size: 13.5px;
-  background: transparent;
-  color: var(--fg-secondary);
-  border: none;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  cursor: pointer;
-}
-.top-tab.active {
-  color: var(--accent);
-  font-weight: 600;
-  border-bottom-color: var(--accent);
-}
-.theme-toggle {
-  flex: none;
-  width: 32px;
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 6px;
-  background: var(--bg-subtle);
-  color: var(--accent);
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  cursor: pointer;
-}
-.theme-toggle:hover {
-  border-color: var(--accent-border);
-  background: var(--bg-hover);
-}
-
-/* ---- 对话区 ---- */
+/*
+ * 外壳（图标条 / 二级栏 / 栅格 / 遮罩）的样式在 AppShell.vue，
+ * 这里只管对话页内部：消息流、气泡、节点条、输入框。
+ *
+ * 原来的 .wrap 有 max-width: 980px + margin: 0 auto，宽屏下两侧各留一大片空白
+ * ——这就是用户说的「两边空白」。布局搬到 AppShell 后彻底没有宽度上限了。
+ */
 .thread {
   flex: 1;
   min-height: 0;
@@ -674,7 +1202,11 @@ function onNovelRemoved() {
   display: flex;
   flex-direction: column;
   gap: 18px;
-  scroll-behavior: smooth;
+  /*
+   * 不设 scroll-behavior: smooth。它会把「直接设 scrollTop」也变成平滑动画，
+   * 而平滑动画在低性能/无头环境里可能根本不推进——实测点提问节点没反应。
+   * 需要平滑时由调用方显式传 behavior，不全局开。
+   */
 }
 .msg {
   display: flex;
@@ -1179,5 +1711,241 @@ button.gear:hover {
   .msg.user .bubble {
     max-width: 86%;
   }
+}
+/* ---- 二级栏：会话列表 / 回收站列表 ---- */
+.session-list,
+.trash-side {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+}
+.new-session {
+  width: 100%;
+  margin-bottom: 6px;
+}
+.session-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.session-group-label {
+  font-size: 11px;
+  color: var(--fg-muted);
+  padding: 8px 6px 4px;
+  letter-spacing: 0.02em;
+}
+.session-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.session-item:hover {
+  background: var(--bg-hover);
+}
+.session-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+.session-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-hint {
+  margin: 10px 6px 0;
+  line-height: 1.6;
+}
+
+/* 会话行：删除按钮平时隐身，hover 才浮现（与资产库同一套口径）。
+   触屏没有 hover，用 @media (hover: none) 常显，否则删不掉。 */
+.session-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.session-del,
+.session-act {
+  flex: none;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.session-row:hover .session-del,
+.session-row:hover .session-act,
+.session-del:focus-visible,
+.session-act:focus-visible {
+  opacity: 1;
+}
+.session-del:hover {
+  color: var(--danger, #e5484d);
+  background: var(--bg-hover);
+}
+.session-act {
+  opacity: 1;
+}
+.session-act:hover {
+  background: var(--bg-hover);
+}
+.session-act.danger {
+  color: var(--danger, #e5484d);
+}
+.session-name.deleted {
+  color: var(--fg-muted);
+  text-decoration: line-through;
+  padding: 7px 9px;
+}
+.session-trash {
+  margin-top: 12px;
+  border-top: 1px solid var(--border);
+  padding-top: 4px;
+}
+.session-trash summary {
+  cursor: pointer;
+  list-style: none;
+}
+.session-trash summary::-webkit-details-marker {
+  display: none;
+}
+
+@media (hover: none) {
+  .session-del {
+    opacity: 1;
+  }
+}
+
+/* 模式切换：分段控件，两个选项等宽 */
+.mode-switch {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  margin-bottom: 6px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+}
+.mode-switch button {
+  flex: 1;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  font-family: inherit;
+  padding: 5px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+.mode-switch button:hover {
+  color: var(--fg);
+}
+.mode-switch button.active {
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+}
+
+/* 章节卡片：标题与正文分开，序号由位置决定 */
+.chapter-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0 2px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.chapter-card {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 7px 9px 4px;
+  background: var(--bg-subtle);
+}
+.chapter-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chapter-index {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+.chapter-title {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  font-family: inherit;
+  padding: 2px 0;
+}
+.chapter-title::placeholder {
+  color: var(--placeholder);
+}
+.chapter-remove {
+  flex: none;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.chapter-remove:hover:not(:disabled) {
+  color: var(--danger, #e5484d);
+  background: var(--bg-hover);
+}
+.chapter-remove:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.chapter-body {
+  max-height: 22vh;
+  font-size: 13px;
+}
+.add-chapter {
+  align-self: flex-start;
+  border: 1px dashed var(--border);
+  background: none;
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+  font-family: inherit;
+  padding: 5px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.add-chapter:hover {
+  border-color: var(--accent-border);
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+.chat-input {
+  min-height: 52px;
 }
 </style>
