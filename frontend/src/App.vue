@@ -1250,7 +1250,7 @@ async function purgeRemovedSession(id: string) {
               v-model="chatDraft"
               class="composer-input chat-input"
               rows="2"
-              placeholder="问点什么……比如「《全球死考》第一章有哪几个角色？」"
+              placeholder="问点什么……"
               @keydown="onKeydown"
             ></textarea>
           </template>
