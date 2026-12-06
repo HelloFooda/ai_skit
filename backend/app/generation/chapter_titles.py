@@ -98,8 +98,14 @@ def _parse_number(text: str) -> int | None:
 
 
 def cn_number(number: int) -> str:
-    """1..999 → 中文数字。超出范围退回阿拉伯数字（不抛异常，别把生成链路带崩）。"""
-    if number <= 0 or number > 999:
+    """1..999 → 中文数字。超出范围退回阿拉伯数字（不抛异常，别把生成链路带崩）。
+
+    调用方（`normalize_chapter_title`）的 `index` 从 1 起，正常不会越界；
+    但函数本身不假设调用方守规矩——返回 `"0"` / `"-1"` 虽然难看，总比抛异常
+    把整条生成链路带崩好。`str()` 兜底同时挡住了 `bool`（`True` 会变成 `"True"`，
+    但没人会拿布尔当章号；真要挡得写 `isinstance`，这里不值得）。
+    """
+    if not isinstance(number, int) or number <= 0 or number > 999:
         return str(number)
     if number < 10:
         return _CN_OUT[number]

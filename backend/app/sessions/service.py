@@ -232,17 +232,29 @@ def delete_session(root: str | Path | None, session_id: str) -> dict:
     session = store.load_session(root, session_id)
     if session.get("deleted_at"):
         raise AssetNotFound(f"会话已在回收站：{session_id}")
+    source = store.session_path(root, session_id)
     target = _trash_path(root, session)
     try:
-        os.replace(store.session_path(root, session_id), target)
+        os.replace(source, target)
     except OSError:
         # 跨设备时 os.replace 失败，退化成 move（回收站与资产通常同盘，退路只是保险）
-        shutil.move(str(store.session_path(root, session_id)), str(target))
+        shutil.move(str(source), str(target))
 
     session["deleted_at"] = _now()
     index = store.load_index(root)
     _upsert(index, store._summary(session))
-    store.save_index(root, index)
+    try:
+        store.save_index(root, index)
+    except BaseException:
+        # 索引写失败必须把文件挪回来，否则留下一条「列表里活着、点进去 404」的幽灵行：
+        # 文件已在回收站，索引却还说它没删。`save_session` 特意选了「先文件后索引」
+        # 的安全顺序，这里挪文件在前是为了让「文件已进回收站」先成立，
+        # 那就必须配一条回滚，否则两个顺序各留一种坏状态。
+        try:
+            os.replace(target, source)
+        except OSError:
+            pass
+        raise
     relative = target.relative_to(store.sessions_dir(root)).as_posix()
     return {"id": session_id, "trash_path": f"{store.SESSIONS_DIR}/{relative}", "files": 1}
 
@@ -258,7 +270,13 @@ def restore_session(root: str | Path | None, session_id: str) -> dict:
     candidates = sorted(base.glob(f"*{TRASH_SEP}{session_id}{TRASH_SEP}*.json"))
     if not candidates:
         raise AssetNotFound(f"回收站里找不到会话文件：{session_id}")
-    source = candidates[-1]
+    # 同一 id 可能被删过多次（删→恢复→再删），取**时间戳最新**的那份。
+    # 文件名形如 `<YYYYMMDD-HHMMSS>~<id>~<标题>.json`，同秒撞名会加 `~2` 后缀，
+    # 所以不能靠字符串排序猜——显式按前缀时间戳排，同秒再按完整名定序。
+    source = max(
+        candidates,
+        key=lambda path: (path.name.split(TRASH_SEP, 1)[0], path.name),
+    )
     destination = store.session_path(root, session_id)
     if destination.exists():
         raise AssetNotFound(f"会话文件已存在，不能恢复覆盖：{session_id}")

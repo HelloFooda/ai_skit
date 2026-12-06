@@ -56,6 +56,11 @@ def _detail(session: dict) -> SessionDetail:
         novel=session.get("novel", ""),
         chapters=session.get("chapters", 0),
         message_count=len(messages),
+        warning=(
+            f"这个会话已有 {len(messages)} 条消息，建议开新会话"
+            if len(messages) >= service.MAX_MESSAGES
+            else ""
+        ),
         deleted_at=session.get("deleted_at"),
         messages=[SessionMessage.model_validate(m) for m in messages],
     )

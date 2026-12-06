@@ -1297,6 +1297,10 @@ class SessionDetail(BaseModel):
     chapters: int = 0
     message_count: int = 0
     deleted_at: str | None = None
+    #: 非致命提示。目前只有一种：消息数已达上限，建议开新会话。
+    #: 不阻断对话（用户可能正说到一半），但必须让前端能提示出来——
+    #: 单文件无限增长会让每次追加的重写成本线性上升。
+    warning: str = ""
     messages: list[SessionMessage] = Field(default_factory=list)
 
 
