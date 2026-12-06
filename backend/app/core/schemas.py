@@ -329,14 +329,42 @@ class SkillCatalogResponse(BaseModel):
 
 # ---------------------------------------------------------------- 小说名 + 多章输入（LangGraph 编排）
 
+class ChapterInput(BaseModel):
+    """一章的结构化输入：标题与正文分开。
+
+    `title` 只是**名字**（「雨夜来客」），序号由服务端按位置补成「第二章：雨夜来客」；
+    已含「第X章」或惯用节名（序章/楔子/终章）的原样保留。规范化只动标题这个元数据，
+    **绝不碰正文**——正文的逐字保真是项目红线。
+
+    `content` 的空白校验必须显式做：`Field(min_length=1)` 放得过 `"   "`，
+    那样的空章会一路进模型、烧掉一次调用。
+    """
+
+    title: str = Field(default="", max_length=120, description="章节标题，可只写名字如「雨夜来客」")
+    content: str = Field(min_length=1, max_length=20_000, description="章节正文，逐字不改")
+
+    @model_validator(mode="after")
+    def _body_not_blank(self) -> "ChapterInput":
+        if not self.content.strip():
+            raise ValueError("章节正文不能是空白")
+        return self
+
+
 class NovelPipelineRequest(BaseModel):
-    """两字段输入：小说名独立；章节标题与正文同框，由行的「第X章」边界确定性切分。"""
+    """小说名 + 章节输入。`chapters` 与 `content` 二选一，`chapters` 优先。
+
+    `content` 是旧路径（标题与正文同框，由行首「第X章」确定性切分），保留给既有
+    调用方与回归测试；新前端走 `chapters`，标题单独一个字段，用户不用手打「第一章：」。
+    """
 
     novel_title: str = Field(min_length=1, max_length=200, description="小说名，逐字保留供资产归档")
+    chapters: list[ChapterInput] = Field(
+        default_factory=list, max_length=20, description="结构化章节；非空时忽略 content"
+    )
     content: str = Field(
-        min_length=10,
+        default="",
         max_length=200_000,
-        description="若干章的「标题行 + 正文」，标题独占一行、从「第X章」开头",
+        description="旧路径：若干章的「标题行 + 正文」，标题独占一行、从「第X章」开头",
     )
 
     character_hint: str = Field(default="", max_length=2_000, description="角色类补充要求")
@@ -352,6 +380,12 @@ class NovelPipelineRequest(BaseModel):
     max_groups: int = Field(default=6, ge=1, le=20, description="每章最多产出几组")
     skills: list[str] = Field(default_factory=list, max_length=20, description="点名装载的技能")
     scene_filter: list[str] = Field(default_factory=list, max_length=20, description="只拆这些场景")
+
+    @model_validator(mode="after")
+    def _need_some_input(self) -> "NovelPipelineRequest":
+        if not self.chapters and not self.content.strip():
+            raise ValueError("chapters 与 content 不能都为空：请提供结构化章节或带标题行的正文")
+        return self
 
 
 class ChapterOutput(BaseModel):
@@ -1185,6 +1219,9 @@ class NovelPipelineResponse(BaseModel):
     total_storyboards: int = 0
     injection_warning: bool = False
     gate_issue_count: int = 0
+    # 非致命提示（如「同时给了 chapters 与 content，已忽略后者」）。
+    # 与 `archive.errors` 分开：那个表示落盘局部失败，这个是请求层面的取舍说明。
+    warnings: list[str] = Field(default_factory=list)
     # 资产归档回告；未触发（如无章）时为 None，局部失败见 archive.errors
     archive: ArchiveReport | None = None
 

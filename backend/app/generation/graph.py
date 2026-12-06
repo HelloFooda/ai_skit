@@ -60,6 +60,9 @@ class NovelGraphState(TypedDict, total=False):
     source_text: str
     params: dict[str, Any]
     run_id: str
+    # 结构化章节（标题与正文已分开）。非空时 split 节点跳过正则切分，
+    # 直接用这份列表——没有源串可比，逐字回拼校验在这里不适用。
+    structured_chapters: list[dict[str, Any]]
 
     chapters: list[dict[str, Any]]
     chapter_index: int
@@ -70,7 +73,33 @@ class NovelGraphState(TypedDict, total=False):
 
 
 def split_node(state: NovelGraphState) -> dict[str, Any]:
-    """把多章原文切成逐字保真的章节列表，并复位游标。"""
+    """把章节输入整理成逐字保真的章节列表，并复位游标。
+
+    两条路径：
+
+    - **结构化**（`structured_chapters` 非空）：标题与正文已经分开，直接用。
+      这里**不做回拼校验**——没有源串可比，`"".join(raw) == source` 恒真、形同虚设。
+      留着它只会让后来者以为这条不变式还在生效。逐字保真的新落点是
+      `generate_chapter(chapter_text=...)` 的入参：那里收到的必须是用户正文框里的
+      原样字符串。
+    - **旧路径**（`source_text`）：行首「第X章」正则切分 + 逐字回拼，逻辑不变。
+    """
+    structured = state.get("structured_chapters") or []
+    if structured:
+        chapters = [
+            {"index": i + 1, "title": c["title"], "text": c["content"], "raw": ""}
+            for i, c in enumerate(structured)
+        ]
+        total = len(chapters) + 3
+        _progress("split", PROGRESS["split_done"].format(n=len(chapters)), 1, total)
+        logger.bind(
+            event="graph_split",
+            run_id=state.get("run_id", "-"),
+            count=len(chapters),
+            mode="structured",
+        ).debug("structured chapters accepted")
+        return {"chapters": chapters, "chapter_index": 0, "results": []}
+
     logger.bind(
         event="graph_split",
         run_id=state.get("run_id", "-"),
@@ -217,23 +246,40 @@ def build_novel_graph():
     return graph.compile()
 
 
+def _initial_state(
+    novel_title: str,
+    source_text: str,
+    params: dict[str, Any] | None,
+    run_id: str,
+    chapters: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """两条入口共用的初始 state。`chapters` 非空时走结构化路径。"""
+    state: dict[str, Any] = {
+        "novel_title": novel_title,
+        "source_text": source_text,
+        "params": params or {},
+        "run_id": run_id,
+    }
+    if chapters:
+        state["structured_chapters"] = chapters
+    return state
+
+
 def run_novel_pipeline(
     novel_title: str,
     source_text: str,
     params: dict[str, Any] | None = None,
     *,
     run_id: str = "-",
+    chapters: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """路由层唯一入口：返回聚合后的 final 字典。"""
+    """路由层唯一入口：返回聚合后的 final 字典。
+
+    `chapters` 非空时跳过行首「第X章」正则切分，直接用结构化章节
+    （每项 `{"title": 已规范化的标题, "content": 逐字正文}`）。
+    """
     compiled = build_novel_graph()
-    outcome = compiled.invoke(
-        {
-            "novel_title": novel_title,
-            "source_text": source_text,
-            "params": params or {},
-            "run_id": run_id,
-        }
-    )
+    outcome = compiled.invoke(_initial_state(novel_title, source_text, params, run_id, chapters))
     return outcome["final"]
 
 
@@ -243,6 +289,7 @@ def stream_novel_pipeline(
     params: dict[str, Any] | None = None,
     *,
     run_id: str = "-",
+    chapters: list[dict[str, Any]] | None = None,
 ):
     """同步生成器：产出 ("progress", 事件dict) 与 ("final", final字典) 两类元组。
 
@@ -253,12 +300,7 @@ def stream_novel_pipeline(
     compiled = build_novel_graph()
     final: dict[str, Any] | None = None
     for mode, chunk in compiled.stream(
-        {
-            "novel_title": novel_title,
-            "source_text": source_text,
-            "params": params or {},
-            "run_id": run_id,
-        },
+        _initial_state(novel_title, source_text, params, run_id, chapters),
         stream_mode=["custom", "values"],
     ):
         if mode == "custom":

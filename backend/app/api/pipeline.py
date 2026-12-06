@@ -20,6 +20,7 @@ from ..core.schemas import (
     chapter_output,
 )
 from ..generation import video_prompts
+from ..generation.chapter_titles import normalize_chapter_title
 from ..generation.archive import archive_novel
 from ..generation.graph import PROGRESS, run_novel_pipeline, stream_novel_pipeline
 from ..generation.llm import extract_assets
@@ -133,6 +134,26 @@ def _novel_params(req: NovelPipelineRequest) -> dict:
     }
 
 
+def _novel_chapters(req: NovelPipelineRequest) -> tuple[list[dict] | None, list[str]]:
+    """结构化章节 → 图输入，同时返回 warnings。
+
+    `chapters` 非空时忽略 `content`——但不能静默丢弃：用户可能两种输入都填了，
+    悄悄用其中一份会让他以为另一份生效了。所以回一条 warning，前端能展示出来。
+
+    标题在这里规范化（纯名字 → 「第二章：雨夜来客」），正文**逐字原样**透传。
+    """
+    if not req.chapters:
+        return None, []
+    items = [
+        {"title": normalize_chapter_title(chapter.title, i + 1), "content": chapter.content}
+        for i, chapter in enumerate(req.chapters)
+    ]
+    warnings = []
+    if req.content.strip():
+        warnings.append("已忽略 content：chapters 非空时以结构化章节为准")
+    return items, warnings
+
+
 def _archive_final(final: dict, run_id: str) -> ArchiveReport:
     """归档副作用：任何异常都只回告，不回滚生成、不抛 500。"""
     try:
@@ -143,7 +164,9 @@ def _archive_final(final: dict, run_id: str) -> ArchiveReport:
         )
 
 
-def _build_novel_response(final: dict, report: ArchiveReport, run_id: str) -> NovelPipelineResponse:
+def _build_novel_response(
+    final: dict, report: ArchiveReport, run_id: str, warnings: list[str] | None = None
+) -> NovelPipelineResponse:
     """final + 归档报告 → 响应契约；两条端点共用同一份组装逻辑。"""
     if report.errors:
         logger.bind(event="archive_degraded", run_id=run_id, errors=report.errors).warning(
@@ -176,6 +199,7 @@ def _build_novel_response(final: dict, report: ArchiveReport, run_id: str) -> No
         total_storyboards=final["total_storyboards"],
         injection_warning=final["injection_warning"],
         gate_issue_count=final["gate_issue_count"],
+        warnings=list(warnings or []),
         archive=report,
     )
 
@@ -193,14 +217,16 @@ def run_novel(req: NovelPipelineRequest):
     不在各节点里写「自约束」前置检查。旧的单章 `/generate` 保持不动。
     """
     run_id = _run_id()
+    chapters, warnings = _novel_chapters(req)
     final = run_novel_pipeline(
         req.novel_title,
         req.content,
         _novel_params(req),
         run_id=run_id,
+        chapters=chapters,
     )
     report = _archive_final(final, run_id)
-    return _build_novel_response(final, report, run_id)
+    return _build_novel_response(final, report, run_id, warnings)
 
 
 @router.post("/generate-novel/stream")
@@ -211,6 +237,8 @@ async def run_novel_stream(req: NovelPipelineRequest):
     异常走 `error` 事件而非断连。生成节点是同步的，用 starlette 线程池包装迭代器，
     避免阻塞事件循环；LangGraph 的进度事件依赖 contextvar，实测跨线程不丢失。
     """
+
+    chapters, warnings = _novel_chapters(req)
 
     async def events():
         run_id = _run_id()
@@ -223,6 +251,7 @@ async def run_novel_stream(req: NovelPipelineRequest):
                     req.content,
                     _novel_params(req),
                     run_id=run_id,
+                    chapters=chapters,
                 )
             ):
                 if kind == "progress":
@@ -239,7 +268,7 @@ async def run_novel_stream(req: NovelPipelineRequest):
                 ProgressEvent(phase="archive", text=PROGRESS["archive_start"], step=0, total=0).model_dump(),
             )
             report = _archive_final(final, run_id)
-            response = _build_novel_response(final, report, run_id)
+            response = _build_novel_response(final, report, run_id, warnings)
             yield _sse("done", response.model_dump(mode="json"))
         except Exception as exc:  # noqa: BLE001 - SSE 里用 error 事件回告，不能让连接无声断开
             logger.bind(event="novel_stream_error", run_id=run_id, error=str(exc)).exception(
