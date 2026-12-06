@@ -142,8 +142,12 @@ export interface GenerateResponse {
   truncated: boolean;
 }
 
-/** 资产库：清单条目与三态状态 */
-export type PromptStatus = "draft" | "edited" | "approved";
+/**
+ * 资产库：清单条目状态。只有两态——`draft`（模板生成，重跑可覆盖）/
+ * `edited`（人动过，重跑不覆盖）。「定稿」已取消，完成度由事实推导：
+ * 条目看 `hasImage`（出过图没有），章节看 `videosComplete`（全部分镜都出片没有）。
+ */
+export type PromptStatus = "draft" | "edited";
 
 export interface PromptEntry {
   id: string;
@@ -154,6 +158,8 @@ export interface PromptEntry {
   status: PromptStatus;
   body_hash: string;
   updated_at: string;
+  /** 已出过设定图？这是事实不是人工声明，取代了原来的「定稿」，列表用它决定是否标绿 */
+  has_image?: boolean;
 }
 
 export interface PromptDetail extends PromptEntry {
@@ -168,7 +174,6 @@ export interface NovelAssetSummary {
   entries: number;
   draft: number;
   edited: number;
-  approved: number;
   /** 章节目录数（章节不进清单，按磁盘统计） */
   chapters?: number;
 }
@@ -181,14 +186,20 @@ export interface ChapterDoc {
   updated_at: string;
 }
 
-/** 一个章节目录：标题名 + 其下文档 */
+/** 一个章节目录：标题名 + 其下文档 + 出片完成度（事实，由后端交叉比对得出） */
 export interface ChapterEntry {
   title: string;
   path: string;
   docs: ChapterDoc[];
+  /** 本章需要出片的**投产条目数**（碎片镜不能独立投产，只能随 GROUP 合生，已排除） */
+  video_total?: number;
+  /** 上述条目里已出过片的数量 */
+  video_done?: number;
+  /** 本章是否已全部出片（`video_total > 0 且 video_done == video_total`） */
+  videos_complete?: boolean;
 }
 
-/** 任意归档 Markdown 的正文（章节文档只读） */
+/** 任意归档 Markdown 的正文（章节文档的读取走它；保存见 `saveAssetDocument`） */
 export interface AssetDocument {
   path: string;
   name: string;
@@ -217,10 +228,32 @@ export function listAssetChapters(novel: string): Promise<ChapterEntry[]> {
   return assetFetch(`/api/assets/novels/${encodeURIComponent(novel)}/chapters`);
 }
 
-/** 读任意归档 Markdown（章节站位/分镜只读查看） */
+/** 读任意归档 Markdown（章节文档的正文） */
 export function getAssetDocument(novel: string, path: string): Promise<AssetDocument> {
   return assetFetch(
     `/api/assets/novels/${encodeURIComponent(novel)}/document?path=${encodeURIComponent(path)}`,
+  );
+}
+
+/**
+ * 人工保存章节文档（`分镜.md` / `角色站位.md`）：**直接改主文件**。
+ *
+ * 与归档层「重跑生成不覆盖已有内容（另写 .generated.md）」是两件事：这里是用户
+ * 明确按下保存，就是要改这份主文件。失败时后端回 400 + 原因（路径越界 / 非 .md /
+ * 非章节文档 / 文件不存在），调用方必须把 `detail` 显示出来，不能吞。
+ */
+export function saveAssetDocument(
+  novel: string,
+  path: string,
+  body: string,
+): Promise<AssetDocument> {
+  return assetFetch(
+    `/api/assets/novels/${encodeURIComponent(novel)}/document?path=${encodeURIComponent(path)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body }),
+    },
   );
 }
 
@@ -233,12 +266,6 @@ export function saveAssetPrompt(id: string, body: string): Promise<PromptDetail>
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ body }),
-  });
-}
-
-export function approveAssetPrompt(id: string): Promise<PromptDetail> {
-  return assetFetch(`/api/assets/prompts/${encodeURIComponent(id)}/approve`, {
-    method: "POST",
   });
 }
 
@@ -429,7 +456,6 @@ export interface NovelGenerateResponse {
     prompts_skipped: number;
     prompt_draft: number;
     prompt_edited: number;
-    prompt_approved: number;
     errors: string[];
   } | null;
 }
@@ -451,6 +477,45 @@ export interface StreamHandlers {
   signal?: AbortSignal;
 }
 
+/**
+ * 通用 SSE 帧解析：把响应体拆成 `(event, payload)` 逐帧交给回调。
+ *
+ * 三条链路（生成 / 出图 / 出片）原本各抄了一份**逐字相同**的解析循环，
+ * 只有事件分派不同。聊天是第四个调用方，再抄一遍就该抽了。
+ *
+ * 协议细节：
+ * - 帧以空行（`\n\n`）分隔；一次 `read()` 可能含多帧或半帧，末段留到下一轮。
+ * - `data:` 可能分多行，按 SSE 规范拼接。
+ * - 帧里没有 `event` 或 `data` 就跳过（心跳、注释行）。
+ */
+export async function readSse(
+  res: Response,
+  onEvent: (event: string, payload: Record<string, unknown>) => void,
+): Promise<void> {
+  if (!res.body) throw new Error("响应没有可读的正文流");
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let split: number;
+    while ((split = buffer.indexOf("\n\n")) >= 0) {
+      const frame = buffer.slice(0, split);
+      buffer = buffer.slice(split + 2);
+      let event = "";
+      let data = "";
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event: ")) event = line.slice(7);
+        else if (line.startsWith("data: ")) data += line.slice(6);
+      }
+      if (!event || !data) continue;
+      onEvent(event, JSON.parse(data) as Record<string, unknown>);
+    }
+  }
+}
+
 /** POST + ReadableStream 解析 SSE（EventSource 只支持 GET，带正文的请求不能用它） */
 export async function generateNovelStream(
   req: NovelGenerateRequest,
@@ -467,31 +532,11 @@ export async function generateNovelStream(
     throw new Error(err.detail || "请求失败");
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    // SSE 帧以空行分隔；一次 read 可能含多帧或半帧，按 \n\n 切，末段留到下一轮。
-    let split: number;
-    while ((split = buffer.indexOf("\n\n")) >= 0) {
-      const frame = buffer.slice(0, split);
-      buffer = buffer.slice(split + 2);
-      let event = "";
-      let data = "";
-      for (const line of frame.split("\n")) {
-        if (line.startsWith("event: ")) event = line.slice(7);
-        else if (line.startsWith("data: ")) data += line.slice(6);
-      }
-      if (!event || !data) continue;
-      const payload = JSON.parse(data);
-      if (event === "progress") handlers.onProgress(payload as ProgressEvent);
-      else if (event === "done") handlers.onDone(payload as NovelGenerateResponse);
-      else if (event === "error") handlers.onError(payload.message || "生成失败");
-    }
-  }
+  await readSse(res, (event, payload) => {
+    if (event === "progress") handlers.onProgress(payload as unknown as ProgressEvent);
+    else if (event === "done") handlers.onDone(payload as unknown as NovelGenerateResponse);
+    else if (event === "error") handlers.onError(String(payload.message || "生成失败"));
+  });
 }
 
 export async function generateNovel(req: NovelGenerateRequest): Promise<NovelGenerateResponse> {
@@ -689,31 +734,13 @@ export async function generateMediaStream(
     throw new Error(err.detail || "请求失败");
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let split: number;
-    while ((split = buffer.indexOf("\n\n")) >= 0) {
-      const frame = buffer.slice(0, split);
-      buffer = buffer.slice(split + 2);
-      let event = "";
-      let data = "";
-      for (const line of frame.split("\n")) {
-        if (line.startsWith("event: ")) event = line.slice(7);
-        else if (line.startsWith("data: ")) data += line.slice(6);
-      }
-      if (!event || !data) continue;
-      const payload = JSON.parse(data);
-      if (event === "progress") handlers.onProgress(payload as ProgressEvent);
-      else if (event === "media") handlers.onMedia(payload as MediaImageRecord);
-      else if (event === "done") handlers.onDone(payload);
-      else if (event === "error") handlers.onError(payload.message || "出图失败");
-    }
-  }
+  await readSse(res, (event, payload) => {
+    if (event === "progress") handlers.onProgress(payload as unknown as ProgressEvent);
+    else if (event === "media") handlers.onMedia(payload as unknown as MediaImageRecord);
+    else if (event === "done")
+      handlers.onDone(payload as unknown as Parameters<typeof handlers.onDone>[0]);
+    else if (event === "error") handlers.onError(String(payload.message || "出图失败"));
+  });
 }
 
 /** ---------------------------------------------------------------- 视频提示词（S6） */
@@ -810,7 +837,7 @@ export interface VideoPromptCompileResponse {
   /** 落盘相对路径；未落盘为空 */
   path: string;
   written: boolean;
-  /** 未落盘原因（edited/approved 保护、机检阻断等） */
+  /** 未落盘原因（edited 保护、机检阻断等） */
   skipped_reason?: string;
   mock?: boolean;
   llm_calls: number;
@@ -829,13 +856,6 @@ export function compileVideoPrompts(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(req),
-  });
-}
-
-/** 定稿：edited → approved；之后重跑不会再覆盖主文件 */
-export function approveVideoPrompt(videoId: string): Promise<VideoPromptDetail> {
-  return assetFetch(`/api/assets/video-prompts/${encodeURIComponent(videoId)}/approve`, {
-    method: "POST",
   });
 }
 
@@ -1103,30 +1123,150 @@ export async function generateVideoStream(
     throw new Error(err.detail || "请求失败");
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let split: number;
-    while ((split = buffer.indexOf("\n\n")) >= 0) {
-      const frame = buffer.slice(0, split);
-      buffer = buffer.slice(split + 2);
-      let event = "";
-      let data = "";
-      for (const line of frame.split("\n")) {
-        if (line.startsWith("event: ")) event = line.slice(7);
-        else if (line.startsWith("data: ")) data += line.slice(6);
-      }
-      if (!event || !data) continue;
-      const payload = JSON.parse(data);
-      if (event === "progress") handlers.onProgress(payload as ProgressEvent);
-      else if (event === "media") handlers.onMedia(payload as MediaVideoRecord);
-      else if (event === "done") handlers.onDone(payload);
-      else if (event === "error")
-        handlers.onError(payload.message || "出片失败", payload as Record<string, unknown>);
-    }
+  await readSse(res, (event, payload) => {
+    if (event === "progress") handlers.onProgress(payload as unknown as ProgressEvent);
+    else if (event === "media") handlers.onMedia(payload as unknown as MediaVideoRecord);
+    else if (event === "done")
+      handlers.onDone(payload as unknown as Parameters<typeof handlers.onDone>[0]);
+    else if (event === "error")
+      handlers.onError(String(payload.message || "出片失败"), payload);
+  });
+}
+
+/** ---------------------------------------------------------------- 会话（M12） */
+
+/** 列表行。`messages` 是**条数**，不是消息数组——详情见 SessionDetail。 */
+export interface SessionSummary {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  /** 最近一次 AIGC 关联的小说名（弱关联，仅供筛选） */
+  novel: string;
+  /** 累计归档章数。注意不是生成次数——一次生成三章算三章 */
+  chapters: number;
+  messages: number;
+  deleted_at: string | null;
+}
+
+export interface SessionMessage {
+  seq: number;
+  role: "user" | "assistant";
+  kind: "text" | "steps" | "result" | "error";
+  mode: "chat" | "aigc";
+  content: string;
+  meta: Record<string, unknown>;
+  created_at: string;
+}
+
+/** 会话详情。`messages` 这里是数组，列表行的同名字段是条数，两者刻意不共用类型。 */
+export interface SessionDetail extends Omit<SessionSummary, "messages"> {
+  message_count: number;
+  messages: SessionMessage[];
+}
+
+export interface NewSessionMessage {
+  role: "user" | "assistant";
+  kind: "text" | "steps" | "result" | "error";
+  mode: "chat" | "aigc";
+  content?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface SessionDeleteResult {
+  id: string;
+  trash_path: string;
+  files: number;
+}
+
+export interface ChatHandlers {
+  onDelta: (text: string) => void;
+  onTool: (name: string, summary: string) => void;
+  onDone: (content: string, meta: Record<string, unknown>) => void;
+  onError: (message: string) => void;
+  signal?: AbortSignal;
+}
+
+/** 列会话。`includeDeleted` 为真时只返回回收站里的（两个视图互斥）。 */
+export function listSessions(includeDeleted = false): Promise<SessionSummary[]> {
+  return assetFetch(`/api/sessions${includeDeleted ? "?deleted=1" : ""}`);
+}
+
+export function createSession(title = "新会话"): Promise<SessionDetail> {
+  return assetFetch("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  });
+}
+
+export function getSession(id: string): Promise<SessionDetail> {
+  return assetFetch(`/api/sessions/${encodeURIComponent(id)}`);
+}
+
+export function renameSession(id: string, title: string): Promise<SessionDetail> {
+  return assetFetch(`/api/sessions/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  });
+}
+
+export function appendSessionMessage(
+  id: string,
+  message: NewSessionMessage,
+): Promise<SessionMessage> {
+  return assetFetch(`/api/sessions/${encodeURIComponent(id)}/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(message),
+  });
+}
+
+/** 软删除：移入回收站，可恢复。 */
+export function deleteSession(id: string): Promise<SessionDeleteResult> {
+  return assetFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function restoreSession(id: string): Promise<SessionDeleteResult> {
+  return assetFetch(`/api/sessions/${encodeURIComponent(id)}/restore`, { method: "POST" });
+}
+
+/** 彻底删除：真删盘、不可恢复。前端必须用独立确认框 + 红字警示。 */
+export function purgeSession(id: string): Promise<SessionDeleteResult> {
+  return assetFetch(`/api/sessions/${encodeURIComponent(id)}/purge`, { method: "DELETE" });
+}
+
+/**
+ * 自由对话一轮（SSE）。
+ *
+ * 与生成链路共用 `readSse`：协议相同，只是事件名不同（delta / tool / done / error）。
+ * 回复正文由后端在流结束后落库，这里只负责渲染。
+ */
+export async function chatStream(
+  id: string,
+  text: string,
+  handlers: ChatHandlers,
+): Promise<void> {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+    signal: handlers.signal,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "请求失败");
   }
+  await readSse(res, (event, payload) => {
+    if (event === "delta") handlers.onDelta(String(payload.text ?? ""));
+    else if (event === "tool")
+      handlers.onTool(String(payload.name ?? "tool"), String(payload.summary ?? ""));
+    else if (event === "done")
+      handlers.onDone(
+        String(payload.content ?? ""),
+        (payload.meta as Record<string, unknown>) ?? {},
+      );
+    else if (event === "error") handlers.onError(String(payload.message || "对话失败"));
+  });
 }
