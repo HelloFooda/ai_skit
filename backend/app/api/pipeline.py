@@ -21,7 +21,6 @@ from ..core.schemas import (
 )
 from ..generation import video_prompts
 from ..generation.archive import archive_novel
-from ..generation.chapter_titles import normalize_chapter_title
 from ..generation.graph import PROGRESS, run_novel_pipeline, stream_novel_pipeline
 from ..generation.llm import extract_assets
 from ..knowledge.skills import catalog, load_all
@@ -140,14 +139,15 @@ def _novel_chapters(req: NovelPipelineRequest) -> tuple[list[dict] | None, list[
     `chapters` 非空时忽略 `content`——但不能静默丢弃：用户可能两种输入都填了，
     悄悄用其中一份会让他以为另一份生效了。所以回一条 warning，前端能展示出来。
 
-    标题在这里规范化（纯名字 → 「第二章：雨夜来客」），正文**逐字原样**透传。
+    标题**完全按用户输入原样使用**，不补序号、不改写——用户会写「序章」「楔子」
+    这类不好归类的节名，自动补「第N章」会把它们变成普通章节。章节顺序就是数组顺序，
+    也就是用户的创建顺序；落盘后按目录创建时间排，与这里一致。
+
+    正文**逐字原样**透传。
     """
     if not req.chapters:
         return None, []
-    items = [
-        {"title": normalize_chapter_title(chapter.title, i + 1), "content": chapter.content}
-        for i, chapter in enumerate(req.chapters)
-    ]
+    items = [{"title": chapter.title, "content": chapter.content} for chapter in req.chapters]
     warnings = []
     if req.content.strip():
         warnings.append("已忽略 content：chapters 非空时以结构化章节为准")

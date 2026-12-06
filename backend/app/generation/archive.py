@@ -77,16 +77,14 @@ def _safe_name(raw: str, fallback: str) -> str:
 
 
 def _chapter_dir_name(title: str) -> str:
-    """章节目录名取标题主名，取不到就用净化后的整行标题。
+    """章节目录名 = 用户输入的标题，只做文件名净化。
 
-    主名判定**委托** `chapter_titles.chapter_label`，不在这里另写一份正则：
-    归档、排序、标题规范化三处必须同一口径。历史上这里用的是不带锚点的
-    `re.search`，于是「序章的雨」被当成前置节、目录名退化成「序章」，
-    与排序层的判断分叉——同一个标题在两个模块里被认成两回事。
+    **不再从标题里抽取「第X章」当目录名**：标题现在完全由用户输入，会写「序章」
+    「楔子」这类节名，也会写「雨夜来客」这种不带编号的名字。抽取主名会把
+    「第一章：雨夜来客」截成「第一章」、把两个都叫「第一章」的不同章节撞成
+    「第一章-2」——目录名与用户看到的标题脱钩，后续按章名定位还会指错。
     """
-    from .chapter_titles import chapter_label
-
-    return _safe_name(chapter_label(title) or (title or "").strip(), "未命名章节")
+    return _safe_name((title or "").strip(), "未命名章节")
 
 
 class _NameBook:

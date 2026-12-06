@@ -421,7 +421,7 @@ export async function generatePackage(req: GenerateRequest): Promise<GenerateRes
 /** 多章编排只放开三种模式；visual_only 依赖单章外部资产表，逐章生成时语义不成立 */
 export type NovelExtractMode = "auto" | "assets_only" | "per_type";
 
-/** 一章的结构化输入：标题只写名字，序号由后端按位置补 */
+/** 一章的结构化输入：标题由用户输入，后端一个字都不改 */
 export interface ChapterInput {
   title: string;
   /** 章节正文，逐字不改 */

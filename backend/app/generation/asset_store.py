@@ -243,20 +243,21 @@ def list_prompts(root: str | Path | None, novel: str) -> list[PromptEntry]:
     return sorted(entries, key=lambda e: (e.category, e.asset_name))
 
 
-def _chapter_sort_key(name: str) -> tuple[int, int, str]:
-    """章节排序：委托 `chapter_titles.chapter_sort_key`。
+def _chapter_created_at(path: Path) -> float:
+    """章节目录的创建时间，用于排序。
 
-    旧实现只认阿拉伯数字（`re.search(r"\\d+")`），而磁盘上的章节是中文数字
-    （`第一章/`），结果是 `序章` / `楔子` 落到最后一档、排在 `第10章` 之后，
-    第二章排到第三章后面。委托出去后中文/阿拉伯都能排，且前置节（序章/楔子）
-    永远最前、收尾节（终章/尾声）永远最后。
-
-    延迟导入：`chapter_titles` 目前不 import `asset_store`，顶层导入也不会循环，
-    但延迟一下更保险——将来谁在这两个模块间加依赖都不会炸。
+    优先 `st_birthtime`（macOS/BSD 有真创建时间，不受改文件影响）；
+    没有就退回 `st_ctime`（Linux 上是 inode 变更时间，不够准但总比没有强），
+    再退回 `st_mtime`。都取不到时返回 0，靠名字兜底。
     """
-    from .chapter_titles import chapter_sort_key
+    try:
+        stat = path.stat()
+    except OSError:
+        return 0.0
+    return float(
+        getattr(stat, "st_birthtime", None) or getattr(stat, "st_ctime", None) or stat.st_mtime
+    )
 
-    return chapter_sort_key(name)
 
 
 def list_chapters(root: str | Path | None, novel: str) -> list[ChapterEntry]:
@@ -275,7 +276,12 @@ def list_chapters(root: str | Path | None, novel: str) -> list[ChapterEntry]:
     # 章节本身不在清单里，但「出了多少片」的事实只存在于清单的 video_prompts[] / videos[]
     manifest = load_manifest(root, novel)
     entries: list[ChapterEntry] = []
-    for child in sorted(chapter_root.iterdir(), key=lambda p: _chapter_sort_key(p.name)):
+    # 按**创建时间**排，不解析标题：用户会写「序章」「楔子」这类不好归类的节名，
+    # 任何按标题猜序号的排序都会把它们排错。创建时间就是用户的输入顺序。
+    # 同秒创建（批量落盘）时用名字兜底，保证顺序稳定、不会每次刷新都跳。
+    for child in sorted(
+        chapter_root.iterdir(), key=lambda p: (_chapter_created_at(p), p.name)
+    ):
         if not child.is_dir() or child.name.startswith("."):
             continue
         docs: list[ChapterDoc] = []

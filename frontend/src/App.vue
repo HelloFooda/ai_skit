@@ -264,7 +264,7 @@ const composerMode = ref<ComposerMode>(
 );
 watch(composerMode, (value) => localStorage.setItem("composer-mode", value));
 
-/** 章节卡片：标题与正文分开，序号由数组位置决定，用户不用手打「第X章」 */
+/** 章节卡片：标题与正文分开。标题由用户输入，顺序就是卡片顺序 */
 interface ChapterCard {
   key: number;
   title: string;
@@ -292,7 +292,18 @@ function chaptersPayload(): { title: string; content: string }[] {
     .map((card) => ({ title: card.title.trim(), content: card.content }));
 }
 
-const canSendAigc = computed(() => chaptersPayload().length > 0);
+/**
+ * 有正文但没标题的卡片。标题现在**不再自动补序号**，留空会落成「未命名章节」，
+ * 所以必须挡住——用户看着自己填的正文却得到一个叫「未命名章节」的目录，
+ * 之后在资产库里根本认不出是哪一章。
+ */
+const untitledCards = computed(() =>
+  chapterCards.value.filter((card) => card.content.trim() && !card.title.trim()),
+);
+
+const canSendAigc = computed(
+  () => chaptersPayload().length > 0 && untitledCards.value.length === 0,
+);
 const canSendChat = computed(() => chatDraft.value.trim().length > 0);
 const canSend = computed(() =>
   composerMode.value === "chat" ? canSendChat.value : canSendAigc.value,
@@ -860,8 +871,21 @@ async function purgeRemovedSession(id: string) {
               <span class="session-name">{{ s.title }}</span>
               <span v-if="s.chapters" class="chip">{{ s.chapters }} 章</span>
             </button>
-            <button class="session-del" title="删除会话" @click.stop="removeSession(s.id)">
-              删
+            <button
+              class="session-del"
+              title="删除会话（移入回收站，可恢复）"
+              aria-label="删除会话"
+              @click.stop="removeSession(s.id)"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  d="M5 7h14M10 7V5.5A1.5 1.5 0 0 1 11.5 4h1A1.5 1.5 0 0 1 14 5.5V7M6.5 7l.8 11.2A1.8 1.8 0 0 0 9.1 20h5.8a1.8 1.8 0 0 0 1.8-1.8L17.5 7"
+                />
+              </svg>
             </button>
           </div>
         </div>
@@ -871,8 +895,39 @@ async function purgeRemovedSession(id: string) {
           <summary class="session-group-label">已删除（{{ deletedSessions.length }}）</summary>
           <div v-for="s in deletedSessions" :key="s.id" class="session-row">
             <span class="session-name deleted" :title="s.title">{{ s.title }}</span>
-            <button class="session-act" @click="undoRemoveSession(s.id)">恢复</button>
-            <button class="session-act danger" @click="purgeRemovedSession(s.id)">彻底删除</button>
+            <button
+              class="session-act"
+              title="恢复到会话列表"
+              aria-label="恢复会话"
+              @click="undoRemoveSession(s.id)"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M4 10a8 8 0 1 1 2.3 5.7M4 10V5m0 5h5"
+                />
+              </svg>
+            </button>
+            <button
+              class="session-act danger"
+              title="从磁盘永久删除，无法恢复"
+              aria-label="彻底删除会话"
+              @click="purgeRemovedSession(s.id)"
+            >
+              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  d="M5 7h14M10 7V5.5A1.5 1.5 0 0 1 11.5 4h1A1.5 1.5 0 0 1 14 5.5V7M6.5 7l.8 11.2A1.8 1.8 0 0 0 9.1 20h5.8a1.8 1.8 0 0 0 1.8-1.8L17.5 7M10 11v5M14 11v5"
+                />
+              </svg>
+            </button>
           </div>
         </details>
       </div>
@@ -1058,22 +1113,6 @@ async function purgeRemovedSession(id: string) {
         </div>
 
         <div class="composer-box">
-          <!-- 模式切换：两种任务的产出形态不同，塞进一个输入框语义会乱 -->
-          <div class="mode-switch">
-            <button
-              :class="{ active: composerMode === 'chat' }"
-              @click="composerMode = 'chat'"
-            >
-              自由对话
-            </button>
-            <button
-              :class="{ active: composerMode === 'aigc' }"
-              @click="composerMode = 'aigc'"
-            >
-              AIGC 制作
-            </button>
-          </div>
-
           <!-- 自由对话：一个问题，一个输入框 -->
           <template v-if="composerMode === 'chat'">
             <textarea
@@ -1085,7 +1124,7 @@ async function purgeRemovedSession(id: string) {
             ></textarea>
           </template>
 
-          <!-- AIGC 制作：小说名 + 逐章卡片（标题与正文分开，序号自动） -->
+          <!-- AIGC 制作：小说名 + 逐章卡片（标题与正文分开，标题由用户输入） -->
           <template v-else>
             <div class="title-row">
               <span class="title-label">小说名</span>
@@ -1118,19 +1157,35 @@ async function purgeRemovedSession(id: string) {
             <div class="chapter-cards">
               <div v-for="(card, i) in chapterCards" :key="card.key" class="chapter-card">
                 <div class="chapter-head">
-                  <span class="chapter-index">第 {{ i + 1 }} 章</span>
+                  <!-- 只显示位置序号，不显示「第N章」：标题完全由用户输入，
+                       这里写「第 1 章」会让人以为章节名就是它、或以为系统会补这个前缀 -->
+                  <span class="chapter-index">{{ i + 1 }}</span>
                   <input
                     v-model="card.title"
                     class="chapter-title"
-                    placeholder="章节标题，留空则自动编号"
+                    :class="{ missing: card.content.trim() && !card.title.trim() }"
+                    :placeholder="
+                      card.content.trim() && !card.title.trim()
+                        ? '这一章还没填标题'
+                        : '章节标题，如「序章」「雨夜来客」'
+                    "
                   />
                   <button
                     class="chapter-remove"
                     :disabled="chapterCards.length <= 1"
                     title="删除这一章"
+                    aria-label="删除这一章"
                     @click="removeChapter(card.key)"
                   >
-                    ×
+                    <svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+                      <path
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.9"
+                        stroke-linecap="round"
+                        d="M6 6l12 12M18 6L6 18"
+                      />
+                    </svg>
                   </button>
                 </div>
                 <textarea
@@ -1149,10 +1204,53 @@ async function purgeRemovedSession(id: string) {
             <button class="gear" @click="showAdvanced = !showAdvanced">
               {{ showAdvanced ? "收起设置" : "高级设置" }}
             </button>
+            <!--
+              模式切换：两种任务的产出形态不同，塞进一个输入框语义会乱。
+              放在高级设置右边、用图标而不是大字按钮——它是「当前用哪种输入」的状态，
+              不是每次都要读一遍的按钮；文案留在 title/aria-label 里给读屏与悬浮提示。
+            -->
+            <div class="mode-icons" role="group" aria-label="输入模式">
+              <button
+                :class="{ active: composerMode === 'chat' }"
+                title="自由对话：就资产库内容问答"
+                aria-label="自由对话"
+                :aria-pressed="composerMode === 'chat'"
+                @click="composerMode = 'chat'"
+              >
+                <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.7"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M20 12a7.5 7.5 0 0 1-7.5 7.5H7L3.5 22v-5.2A7.5 7.5 0 0 1 12.5 4.5 7.5 7.5 0 0 1 20 12Z"
+                  />
+                </svg>
+              </button>
+              <button
+                :class="{ active: composerMode === 'aigc' }"
+                title="AIGC 制作：生成分镜、提示词与出图出片"
+                aria-label="AIGC 制作"
+                :aria-pressed="composerMode === 'aigc'"
+                @click="composerMode = 'aigc'"
+              >
+                <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.7"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.4l-1.9-5.6L4.5 10.9 10.1 9 12 3.5ZM18.5 16l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z"
+                  />
+                </svg>
+              </button>
+            </div>
             <span class="muted small">
               <template v-if="composerMode === 'chat'">⌘/Ctrl + Enter 发送</template>
               <template v-else>
-                ⌘/Ctrl + Enter 发送 · 标题只需写名字，序号自动补
+                ⌘/Ctrl + Enter 发送 · 章节顺序按你添加的顺序
               </template>
             </span>
             <span class="spacer"></span>
@@ -1796,13 +1894,17 @@ button.gear:hover {
 .session-del,
 .session-act {
   flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
   border: none;
   background: none;
   color: var(--fg-muted);
   font-size: 11.5px;
   font-family: inherit;
   cursor: pointer;
-  padding: 3px 6px;
+  padding: 0;
   border-radius: 4px;
   opacity: 0;
   transition: opacity 0.12s ease;
@@ -1813,7 +1915,8 @@ button.gear:hover {
 .session-act:focus-visible {
   opacity: 1;
 }
-.session-del:hover {
+.session-del:hover,
+.session-act.danger:hover {
   color: var(--danger, #e5484d);
   background: var(--bg-hover);
 }
@@ -1851,38 +1954,46 @@ button.gear:hover {
 }
 
 /* 模式切换：分段控件，两个选项等宽 */
-.mode-switch {
+/* 模式图标组：与「高级设置」同高同底色，靠右排在一起。
+   选中态用主色描边+填充，未选是静音灰——一眼看出当前在哪个模式。 */
+.mode-icons {
   display: flex;
   gap: 2px;
   padding: 2px;
-  margin-bottom: 6px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--bg-subtle);
 }
-.mode-switch button {
-  flex: 1;
+.mode-icons button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border: none;
+  border-radius: 6px;
   background: none;
   color: var(--fg-muted);
-  font-size: 12.5px;
-  font-family: inherit;
-  padding: 5px 10px;
-  border-radius: 5px;
   cursor: pointer;
-  transition:
-    background 0.12s ease,
-    color 0.12s ease;
+  transition: color 0.12s ease, background 0.12s ease;
 }
-.mode-switch button:hover {
-  color: var(--fg);
+.mode-icons button:hover {
+  color: var(--fg-primary);
+  background: var(--bg-hover);
 }
-.mode-switch button.active {
-  background: var(--bg);
-  color: var(--fg);
-  box-shadow: var(--shadow);
+.chapter-title.missing {
+  border-color: var(--danger, #e5484d);
+}
+.chapter-title.missing::placeholder {
+  color: var(--danger, #e5484d);
 }
 
-/* 章节卡片：标题与正文分开，序号由位置决定 */
+.mode-icons button.active {
+  color: var(--accent, #4f7cff);
+  background: var(--bg-elevated, #fff);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+
+/* 章节卡片：标题与正文分开；标题由用户输入，顺序按卡片顺序 */
 .chapter-cards {
   display: flex;
   flex-direction: column;
