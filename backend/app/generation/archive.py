@@ -56,12 +56,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # 文件系统非法字符：Windows 保留字符 + 路径分隔符 + 控制字符。
 # 虽然本机是 macOS，也一并挡掉，保证归档目录拷到任何机器都能用。
 _ILLEGAL = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-# 章节标题主名：与 chapters.py 的识别口径一致（第X章/序章/楔子等），
-# 用于把「第一章：雨夜来客」映射成目录名「第一章」。
-_HEADING_MAIN = re.compile(
-    r"(?:第[零〇一二三四五六七八九十百千万两0-9]+[章节回部篇集]"
-    r"|序章|序幕|楔子|引子|终章|尾声|后记|番外)"
-)
 MAX_NAME_CHARS = 80
 
 
@@ -83,10 +77,16 @@ def _safe_name(raw: str, fallback: str) -> str:
 
 
 def _chapter_dir_name(title: str) -> str:
-    """章节目录名取标题主名，取不到就用净化后的整行标题。"""
-    match = _HEADING_MAIN.search(title or "")
-    raw = match.group(0) if match else (title or "").strip()
-    return _safe_name(raw, "未命名章节")
+    """章节目录名取标题主名，取不到就用净化后的整行标题。
+
+    主名判定**委托** `chapter_titles.chapter_label`，不在这里另写一份正则：
+    归档、排序、标题规范化三处必须同一口径。历史上这里用的是不带锚点的
+    `re.search`，于是「序章的雨」被当成前置节、目录名退化成「序章」，
+    与排序层的判断分叉——同一个标题在两个模块里被认成两回事。
+    """
+    from .chapter_titles import chapter_label
+
+    return _safe_name(chapter_label(title) or (title or "").strip(), "未命名章节")
 
 
 class _NameBook:
@@ -270,6 +270,41 @@ def archive_novel(final: dict, root: str | Path | None = None) -> ArchiveReport:
         report.files_written += 1
         return target
 
+    def write_chapter_doc(directory: Path, filename: str, text: str) -> None:
+        """章节文档（角色站位 / 分镜）落盘：**已有内容绝不静默覆盖**。
+
+        这两份是创作文档，不是可再生的模板产物：用户可能在 S4/S5 之后手改过运镜、
+        站位、台词断句。旧实现直接 `_atomic_write` 覆盖，重跑一次生成就把手改内容
+        冲掉，且没有任何提示（实测踩过：一次验证跑把整章分镜换成测试内容）。
+
+        规则与图片提示词的三态保护同向，但章节不进 `_manifest.json`（没有 draft/
+        edited），所以改用内容比对兜底：
+
+        - 文件不存在 → 正常写入；
+        - 内容逐字相同 → 什么都不做（重跑同输入不产生噪音）；
+        - 内容不同 → 主文件**保持原样**，新内容写 `<名称>.generated.md` 对照副本，
+          由人决定是否采用。报告里记 `chapter_docs_kept`，回告能看出被保护了几份。
+        """
+        target = directory / f"{filename}.md"
+        if target.is_file():
+            try:
+                current = target.read_text(encoding="utf-8")
+            except OSError as exc:  # 读不出来就别冒险覆盖
+                report.errors.append(f"章节文档读取失败，已跳过：{filename}：{exc}")
+                report.chapter_docs_kept += 1
+                return
+            if current.rstrip() == text.rstrip():
+                return  # 幂等重跑：内容没变，不重写也不计数
+            generated = target.with_name(target.stem + GENERATED_SUFFIX + target.suffix)
+            _atomic_write(generated, text)
+            report.chapter_docs_kept += 1
+            logger.bind(event="chapter_doc_kept", doc=filename).warning(
+                "章节文档已存在且内容不同，主文件未覆盖，改写对照副本"
+            )
+            return
+        _atomic_write(target, text)
+        report.files_written += 1
+
     # ---- 第一遍：跨章收集三类资产与章节数据
     characters: dict[str, dict] = {}
     scenes: dict[str, dict] = {}
@@ -318,8 +353,8 @@ def archive_novel(final: dict, root: str | Path | None = None) -> ArchiveReport:
         current_hash = body_hash(document)
         prior = by_id.get(eid)
 
-        if prior is not None and prior.status in ("edited", "approved"):
-            # 人工修订/已定稿：主文件不碰；模板 hash 变了就写对照副本供人工采用。
+        if prior is not None and prior.status == "edited":
+            # 人工修订过：主文件不碰；模板 hash 变了就写对照副本供人工采用。
             report.prompts_skipped += 1
             main_path = novel_dir / prior.path
             generated = main_path.with_name(main_path.stem + GENERATED_SUFFIX + main_path.suffix)
@@ -403,9 +438,9 @@ def archive_novel(final: dict, root: str | Path | None = None) -> ArchiveReport:
                 continue
             directory = chapter_root / chapter_book.take(_chapter_dir_name(title))
             if blockings:
-                write(directory, "角色站位", _render_blockings(title, blockings))
+                write_chapter_doc(directory, "角色站位", _render_blockings(title, blockings))
             if storyboards:
-                write(directory, "分镜", _render_storyboards(title, storyboards))
+                write_chapter_doc(directory, "分镜", _render_storyboards(title, storyboards))
             report.chapters += 1
     except Exception as exc:  # noqa: BLE001 - 单章失败不阻断其余归档
         report.errors.append(f"章节归档失败：{exc}")
@@ -420,8 +455,6 @@ def archive_novel(final: dict, root: str | Path | None = None) -> ArchiveReport:
             report.prompt_draft += 1
         elif item.status == "edited":
             report.prompt_edited += 1
-        elif item.status == "approved":
-            report.prompt_approved += 1
 
     logger.bind(
         event="archive_done",

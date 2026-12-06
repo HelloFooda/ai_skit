@@ -39,7 +39,7 @@
 ## 三态与落盘
 
 正文只在 `章节/<章节>/视频提示词.md`，清单 `_manifest.json` 的 `video_prompts[]` 只存索引与 hash。
-`draft` 覆盖重跑；`edited` / `approved` 不碰主文件，模板 hash 变了另写 `.generated.md` 对照副本。
+`draft` 覆盖重跑；`edited` 不碰主文件，模板 hash 变了另写 `.generated.md` 对照副本。
 """
 
 from __future__ import annotations
@@ -1035,7 +1035,7 @@ def save_video_prompts(
 ) -> tuple[VideoPromptEntry, bool, str]:
     """落盘《视频提示词.md》并刷新清单索引，返回 `(entry, written, skipped_reason)`。
 
-    三态保护与图片提示词同口径：`edited` / `approved` 不覆盖主文件，模板 hash 变了就写
+    两态保护与图片提示词同口径：`edited` 不覆盖主文件，模板 hash 变了就写
     `.generated.md` 对照副本；`draft` 原子覆盖（幂等，重跑不叠加）。
     """
     chapter_dir, chapter_name = resolve_chapter_dir(root, novel, chapter_title)
@@ -1048,7 +1048,7 @@ def save_video_prompts(
     prior = next((item for item in manifest.video_prompts if item.id == entry_id), None)
     skipped_reason = ""
 
-    if prior is not None and prior.status in ("edited", "approved") and not force:
+    if prior is not None and prior.status == "edited" and not force:
         generated = target.with_name(target.stem + GENERATED_SUFFIX + target.suffix)
         if prior.body_hash != current_hash:
             _atomic_write(generated, document)
@@ -1310,17 +1310,6 @@ def save_video_prompt(root: str | Path | None, video_id: str, text: str) -> Vide
     entry.status = "edited"
     entry.updated_at = utc_now()
     entry.items = _split_items(body)
-    save_manifest(root, novel, manifest)
-    return read_video_prompt(root, video_id)
-
-
-def approve_video_prompt(root: str | Path | None, video_id: str) -> VideoPromptDetail:
-    """定稿：只允许 edited → approved（draft 必须先人工保存一次）。"""
-    novel, manifest, entry = _find_video_entry(root, video_id)
-    if entry.status != "edited":
-        raise PromptRejected(f"只有 edited 状态可定稿，当前为 {entry.status}")
-    entry.status = "approved"
-    entry.updated_at = utc_now()
     save_manifest(root, novel, manifest)
     return read_video_prompt(root, video_id)
 

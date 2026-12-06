@@ -20,6 +20,7 @@ from loguru import logger
 from ..core.schemas import (
     AssetDeleteResult,
     AssetDocument,
+    AssetDocumentSaveRequest,
     AssetRestoreResult,
     ChapterEntry,
     NovelAssetSummary,
@@ -32,7 +33,6 @@ from ..core.schemas import (
     VideoPromptEntry,
 )
 from ..generation.asset_store import (
-    approve_prompt,
     delete_novel,
     delete_prompt,
     list_chapters,
@@ -45,10 +45,10 @@ from ..generation.asset_store import (
     read_prompt,
     regenerate_prompt,
     restore_trash,
+    save_document,
     save_prompt,
 )
 from ..generation.video_prompts import (
-    approve_video_prompt,
     list_video_prompts,
     read_video_prompt,
     save_video_prompt,
@@ -77,8 +77,32 @@ def get_chapters(novel: str):
 
 @router.get("/novels/{novel}/document", response_model=AssetDocument)
 def get_document(novel: str, path: str):
-    """读小说目录下任意一份归档 Markdown（章节站位/分镜只读）。`path` 相对小说目录。"""
+    """读小说目录下任意一份归档 Markdown。`path` 相对小说目录。
+
+    章节的 `分镜.md` / `角色站位.md` 可人工编辑（保存见下面的 PUT）；提示词正文
+    仍走 `/prompts/{id}` 与 `/video-prompts/{id}`，那里有结构校验与状态。
+    """
     return read_document(None, novel, path)
+
+
+@router.put("/novels/{novel}/document", response_model=AssetDocument)
+def update_document(novel: str, path: str, req: AssetDocumentSaveRequest):
+    """人工保存章节文档（`分镜.md` / `角色站位.md`）：**直接改主文件**。
+
+    与归档层 `archive.write_chapter_doc` 是两件事，不能混：那条规则是「重跑生成
+    不覆盖已有内容」（内容不同就另写 `.generated.md`）；这里是用户按下保存，
+    就是要改这份主文件。混用会让保存"看起来成功、实际没改"。
+
+    只接受 `章节/<章节标题>/分镜.md` 与 `章节/<章节标题>/角色站位.md`：
+    `视频提示词.md` 有结构校验与清单状态（status / body_hash / items），
+    必须走 `PUT /api/assets/video-prompts/{id}`，否则清单停在旧值、
+    「已编辑不覆盖主文件」的保护当场失效。
+    """
+    document = save_document(None, novel, path, req.body)
+    logger.bind(
+        event="asset_document_saved", novel=novel, path=document.path, chars=len(document.body)
+    ).info("asset chapter document saved")
+    return document
 
 
 @router.get("/prompts/{prompt_id}", response_model=PromptDetail)
@@ -94,14 +118,6 @@ def update_prompt(prompt_id: str, req: PromptSaveRequest):
     logger.bind(event="asset_prompt_saved", prompt_id=prompt_id, chars=len(detail.body)).info(
         "asset prompt saved"
     )
-    return detail
-
-
-@router.post("/prompts/{prompt_id}/approve", response_model=PromptDetail)
-def approve(prompt_id: str):
-    """定稿：edited → approved；之后归档重跑不会再碰这条。"""
-    detail = approve_prompt(None, prompt_id)
-    logger.bind(event="asset_prompt_approved", prompt_id=prompt_id).info("asset prompt approved")
     return detail
 
 
@@ -136,14 +152,6 @@ def update_video_prompt(video_id: str, req: PromptSaveRequest):
     logger.bind(event="video_prompt_saved", video_id=video_id, chars=len(detail.body)).info(
         "video prompt saved"
     )
-    return detail
-
-
-@router.post("/video-prompts/{video_id}/approve", response_model=VideoPromptDetail)
-def approve_video(video_id: str):
-    """定稿：edited → approved；之后 M8 重跑不会再覆盖主文件。"""
-    detail = approve_video_prompt(None, video_id)
-    logger.bind(event="video_prompt_approved", video_id=video_id).info("video prompt approved")
     return detail
 
 

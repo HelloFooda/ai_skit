@@ -37,10 +37,23 @@ PRELUDE = frozenset({"序章", "序幕", "楔子", "引子"})
 #: 收尾节：排在最后。
 CODA = frozenset({"终章", "尾声", "后记", "番外"})
 
-#: 章节标题主名。与 `archive._HEADING_MAIN` 同一口径（第X章/回/节/部/篇/集 + 惯用节名）。
+#: 章节标题主名。与 `archive._HEADING_MAIN`、`chapters._HEADING_RE` 同一口径
+#: （第X章/回/节/部/篇/集 + 惯用节名）。
+#:
+#: **必须锚定在标题开头**（`^`）。用不带锚点的 `search` 会把「标题里恰好含这几个字」
+#: 的普通标题误判成「已含章节标记」：`序章的雨` 会被当成前置节排到全书最前、
+#: `回忆第一章的雨夜` 会与真正的第一章同号、排序退化成字符串比较，
+#: 而磁盘目录名跟着错（`第一章` 撞名变成 `第一章-2`）。三章里两章序号错，
+#: 用户还看不到任何提示。`chapters._HEADING_RE` 本来就是行首锚定的，这里对齐它。
+#: 「第X章」后面可以跟任意标题正文（`第二章：雨夜来客`），但惯用节名（序章/楔子/
+#: 终章…）是**整词**——它们本身就是一个完整标题。`序章的雨` 是「标题叫『序章的雨』」，
+#: 不是「序章 + 的雨」；把它当章节标记会排错档、并让后续章节序号全错。
+#: 所以惯用节名只允许后面跟分隔符（`序章：xxx`）或直接结束。
 _HEADING_MAIN = re.compile(
+    r"^[ \t]*(?:[^\w\s]{1,3}[ \t]*)?(?P<label>"
     r"(?:第[零〇一二三四五六七八九十百千万两0-9]+[章节回部篇集]"
-    r"|序章|序幕|楔子|引子|终章|尾声|后记|番外)"
+    r"|(?:序章|序幕|楔子|引子|终章|尾声|后记|番外)(?=[ \t]*[：:、.．]|[ \t]*$))"
+    r")"
 )
 #: 从标题里抽数字部分（中文或阿拉伯）。
 _NUM = re.compile(r"第([零〇一二三四五六七八九十百千万两0-9]+)")
@@ -115,16 +128,26 @@ def normalize_chapter_title(raw: str, index: int) -> str:
     text = (raw or "").strip()
     if not text:
         return f"第{cn_number(index)}章"
-    if _HEADING_MAIN.search(text):
-        # 已含「第X章」或惯用节名：原样保留，避免出现「第二章：第二章：…」
+    if _HEADING_MAIN.match(text):
+        # 标题**以**「第X章」或惯用节名开头：原样保留，避免出现「第二章：第二章：…」
         return text
     return f"第{cn_number(index)}章：{text}"
 
 
+def chapter_label(name: str) -> str:
+    """取标题的「主名」（`第一章` / `序章` / …）。取不到返回空串。
+
+    归档层用它决定章节目录名。**必须与 `chapter_sort_key` 同口径**——两处各写
+    一份正则就会分叉：同一标题在排序里是普通章节、在目录名里成了前置节。
+    """
+    match = _HEADING_MAIN.match(name or "")
+    return match.group("label") if match else ""
+
+
 def chapter_sort_key(name: str) -> tuple[int, int, str]:
     """章节排序键：前置节 < 正文章节（按数字）< 其它 < 收尾节。"""
-    match = _HEADING_MAIN.search(name or "")
-    label = match.group(0) if match else (name or "")
+    match = _HEADING_MAIN.match(name or "")
+    label = match.group("label") if match else (name or "")
     if label in PRELUDE:
         return (0, 0, name)
     if label in CODA:
