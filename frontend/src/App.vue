@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AppShell from "./AppShell.vue";
 import AssetLibrary from "./AssetLibrary.vue";
 import ChapterAssetDrawer from "./ChapterAssetDrawer.vue";
@@ -32,33 +32,57 @@ import { theme, toggleTheme } from "./theme";
 
 const tab = ref<"generate" | "library" | "trash">("generate");
 const novelTitle = ref("");
-
-/**
- * 小说名下拉里的「新建」项。选它 = 自己输书名，此时才显示输入框；
- * 选已归档小说时书名由选项决定，输入框隐藏（名字已经在选项里了，再输一遍是重复）。
- */
-const NEW_NOVEL = "__new__";
-/** 当前选的是哪一本：已归档小说名，或 `NEW_NOVEL`。默认「未归档小说」。 */
-const pickedNovel = ref<string>(NEW_NOVEL);
 const content = ref("");
 
-/** 已归档小说：小说名输入框的候选项，name 是磁盘目录名（归档用的就是它） */
+/**
+ * 小说名选择：**幽灵行**（无边框题注）+ 浮层。
+ *
+ * 为什么不用原生 `<select>`：它的箭头由操作系统绘制，圆角/描边/字体度量跟旁边的
+ * 输入框对不上，两个控件并排像「两个不认识的人站在一起」；更要紧的是
+ * `select + input` 让两个控件在抢「这本书叫什么」的解释权——用户得先读懂
+ * 「这两个框什么关系」才能操作。
+ *
+ * 现在把「用已有 / 新建」表达成**换形态**而不是换状态：
+ * - 已归档 = 一个**值**：静态文字 + 箭头，点了弹浮层
+ * - 新建   = 一个**动作**：原地变成要你打字的小框
+ * 形式自己说话，不需要额外文案解释。
+ */
+const novelPickOpen = ref(false);
+/** 浮层里搜索已归档小说 */
+const novelQuery = ref("");
+/** 新建态：这一行换成输入框。默认新建（与原来的「未归档小说」默认一致）。 */
+const novelCreating = ref(true);
+/** 浮层里高亮的行号（键盘 ↑↓ 用）；-1 = 没高亮 */
+const novelActive = ref(-1);
+
+const novelPickerEl = ref<HTMLElement | null>(null);
+const novelSearchEl = ref<HTMLInputElement | null>(null);
+const novelCreatingEl = ref<HTMLInputElement | null>(null);
+
+/** 已归档小说：候选列表，name 是磁盘目录名（归档用的就是它） */
 const novelOptions = ref<NovelAssetSummary[]>([]);
 const novelListNotice = ref("");
+
+/** 浮层里过滤后的候选；搜索为空时全量（按 updated_at 倒序已在加载时排好） */
+const filteredNovels = computed(() => {
+  const q = novelQuery.value.trim().toLowerCase();
+  if (!q) return novelOptions.value;
+  return novelOptions.value.filter((n) => n.name.toLowerCase().includes(q));
+});
 
 async function loadNovelOptions() {
   try {
     const list = await listAssetNovels();
     // 最近更新的排前面，省得每次翻找
     novelOptions.value = [...list].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    // 选中的那本可能刚在资产库里被删掉：下拉里已经没有它，但 pickedNovel 还指着它，
-    // 于是下拉显示空白、发出去的书名却是个不存在的目录。回落到「未归档小说」，
+    // 选中的那本可能刚在资产库里被删掉：候选里已经没有它，但 novelTitle 还指着它，
+    // 于是界面显示一个不存在的名字、发出去却建出同名目录。回落到新建态，
     // 让用户明确知道自己要重新选或重新输。
     if (
-      pickedNovel.value !== NEW_NOVEL &&
-      !novelOptions.value.some((n) => n.name === pickedNovel.value)
+      !novelCreating.value &&
+      !novelOptions.value.some((n) => n.name === novelTitle.value)
     ) {
-      pickedNovel.value = NEW_NOVEL;
+      novelCreating.value = true;
       novelTitle.value = "";
     }
     novelListNotice.value = "";
@@ -67,14 +91,84 @@ async function loadNovelOptions() {
   }
 }
 
-function onNovelPick(event: Event) {
-  const value = (event.target as HTMLSelectElement).value;
-  pickedNovel.value = value;
-  // 选已归档小说 → 书名就是它；选「未归档」→ 清空交给用户自己输。
-  // 不清空的话，从已归档切到「未归档」时输入框里会留着上一本的名字，
-  // 用户以为要输新的、实际发出去的是旧书名。
-  novelTitle.value = value === NEW_NOVEL ? "" : value;
+/** 点书名（已归档态）或「选已有」：开浮层，聚焦搜索框 */
+async function openNovelPicker() {
+  novelPickOpen.value = true;
+  novelQuery.value = "";
+  novelActive.value = -1;
+  await nextTick();
+  novelSearchEl.value?.focus();
 }
+
+function closeNovelPicker() {
+  novelPickOpen.value = false;
+  novelQuery.value = "";
+  novelActive.value = -1;
+}
+
+/** 选中一本已归档小说：这一行回到「值」形态 */
+function pickNovel(name: string) {
+  novelTitle.value = name;
+  novelCreating.value = false;
+  closeNovelPicker();
+}
+
+/** 切到新建态：原地变成输入框，光标落进去 */
+async function startNewNovel() {
+  novelTitle.value = "";
+  novelCreating.value = true;
+  closeNovelPicker();
+  await nextTick();
+  novelCreatingEl.value?.focus();
+}
+
+/** 新建态点「选已有」退回：清掉打的字，回到选书 */
+async function backToPicking() {
+  novelTitle.value = "";
+  novelCreating.value = false;
+  await openNovelPicker();
+}
+
+/** 浮层键盘：↑↓ 移动高亮，Enter 选中，Esc 关闭 */
+function onNovelKeydown(e: KeyboardEvent) {
+  if (!novelPickOpen.value) return;
+  const rows = filteredNovels.value;
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    novelActive.value = rows.length ? (novelActive.value + 1) % rows.length : -1;
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    novelActive.value = rows.length
+      ? (novelActive.value - 1 + rows.length) % rows.length
+      : -1;
+  } else if (e.key === "Enter") {
+    // 有高亮就选高亮那本；没有就把搜索框里的字当新书名
+    e.preventDefault();
+    if (novelActive.value >= 0 && rows[novelActive.value]) {
+      pickNovel(rows[novelActive.value].name);
+    } else if (novelQuery.value.trim()) {
+      novelTitle.value = novelQuery.value.trim();
+      novelCreating.value = true;
+      closeNovelPicker();
+      // 必须把焦点送进新建输入框：否则光标留在已经关掉的搜索框上，
+      // 用户按了回车却打不了字，得再点一次输入框
+      void nextTick().then(() => novelCreatingEl.value?.focus());
+    }
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    closeNovelPicker();
+  }
+}
+
+/** 点浮层外面关掉它 */
+function onDocClick(e: MouseEvent) {
+  if (!novelPickOpen.value) return;
+  const host = novelPickerEl.value;
+  if (host && !host.contains(e.target as Node)) closeNovelPicker();
+}
+
+onMounted(() => document.addEventListener("click", onDocClick));
+onBeforeUnmount(() => document.removeEventListener("click", onDocClick));
 
 // 高级设置：默认全部走默认口径，用户不用管
 const showAdvanced = ref(false);
@@ -319,9 +413,15 @@ const untitledCards = computed(() =>
   chapterCards.value.filter((card) => card.content.trim() && !card.title.trim()),
 );
 
-/** 选了「未归档小说」却没输书名：挡在发送前，别落成「未命名小说」目录。 */
+// 搜索词一变，过滤结果就变了，旧的高亮索引会越界（表现为「没有一行高亮」，
+// 按 Enter 落到新建分支）。重置到第一行，键盘操作才连贯。
+watch(novelQuery, () => {
+  novelActive.value = filteredNovels.value.length ? 0 : -1;
+});
+
+/** 新建态却没输书名：挡在发送前，别落成「未命名小说」目录。 */
 const novelNameMissing = computed(
-  () => pickedNovel.value === NEW_NOVEL && !novelTitle.value.trim(),
+  () => novelCreating.value && !novelTitle.value.trim(),
 );
 
 const canSendAigc = computed(
@@ -1157,30 +1257,83 @@ async function purgeRemovedSession(id: string) {
 
           <!-- AIGC 制作：小说名 + 逐章卡片（标题与正文分开，标题由用户输入） -->
           <template v-else>
-            <div class="title-row">
-              <select
-                class="novel-pick"
-                :value="pickedNovel"
-                title="选择已归档小说，或新建一本"
-                @change="onNovelPick"
+            <!--
+              小说名：幽灵行（无边框题注）+ 浮层。
+              「用已有 / 新建」表达成换形态——已归档是一个**值**（文字+箭头），
+              新建是一个**动作**（要你打字的框）。不额外加边框，避免与
+              输入区外框、章节卡片三层横线打架。
+            -->
+            <div ref="novelPickerEl" class="novel-line">
+              <span class="novel-caption">小说</span>
+
+              <!-- 已归档态：静态文字 + 自绘箭头，点了开浮层 -->
+              <button
+                v-if="!novelCreating"
+                class="novel-value"
+                :class="{ open: novelPickOpen }"
+                title="换一本已归档小说"
+                @click="openNovelPicker"
               >
-                <!-- 默认项：未归档 = 自己输书名。选它时右侧输入框出现，
-                     选已归档小说时输入框消失（名字由选项决定，不用再输一遍）。 -->
-                <option :value="NEW_NOVEL">未归档小说</option>
-                <option v-for="n in novelOptions" :key="n.name" :value="n.name">
-                  {{ n.title }}
-                </option>
-              </select>
-              <input
-                v-if="pickedNovel === NEW_NOVEL"
-                v-model="novelTitle"
-                class="title-input"
-                :class="{ missing: novelNameMissing }"
-                placeholder="小说名"
-              />
-              <span v-if="novelListNotice" class="muted small" :title="novelListNotice">
-                候选加载失败
-              </span>
+                <span class="novel-name">{{ novelTitle || "选择已归档" }}</span>
+                <svg class="novel-chev" viewBox="0 0 24 24" width="11" height="11" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M6 9l6 6 6-6"
+                  />
+                </svg>
+              </button>
+
+              <!-- 新建态：原地变成要打字的小框，右侧留一个退回入口 -->
+              <template v-else>
+                <input
+                  ref="novelCreatingEl"
+                  v-model="novelTitle"
+                  class="novel-new"
+                  :class="{ missing: novelNameMissing }"
+                  placeholder="输入小说名"
+                />
+                <button class="novel-back" @click="backToPicking">选已有</button>
+              </template>
+
+              <!-- 候选加载失败：一个小图标，不用文字撑高整行 -->
+              <span
+                v-if="novelListNotice"
+                class="novel-warn"
+                :title="`候选加载失败：${novelListNotice}`"
+                >⚠</span
+              >
+
+              <!-- 浮层：搜索框 + 列表 + 底部「新建小说」出口 -->
+              <div v-if="novelPickOpen" class="novel-pop" @click.stop>
+                <div class="novel-pop-search">
+                  <input
+                    ref="novelSearchEl"
+                    v-model="novelQuery"
+                    placeholder="搜索已归档小说…"
+                    @keydown="onNovelKeydown"
+                  />
+                </div>
+                <div class="novel-pop-list">
+                  <p v-if="!filteredNovels.length" class="novel-pop-empty">
+                    {{ novelOptions.length ? "没有匹配的小说" : "还没有归档过小说" }}
+                  </p>
+                  <button
+                    v-for="(n, i) in filteredNovels"
+                    :key="n.name"
+                    class="novel-pop-item"
+                    :class="{ active: i === novelActive }"
+                    @click="pickNovel(n.name)"
+                  >
+                    <span class="novel-pop-name">{{ n.name }}</span>
+                    <span v-if="n.chapters" class="novel-pop-meta">{{ n.chapters }} 章</span>
+                  </button>
+                </div>
+                <button class="novel-pop-new" @click="startNewNovel">＋ 新建小说</button>
+              </div>
             </div>
 
             <div class="chapter-cards">
@@ -1644,43 +1797,214 @@ async function purgeRemovedSession(id: string) {
     var(--shadow),
     0 0 0 3px var(--accent-ring);
 }
-.title-row {
+/* ---- 小说名：幽灵行 ----
+   这一行是「这本书叫什么」的题注，不是控件，所以**不描边**：
+   页面上已有输入区外框(18px)+章节卡片(14px)两层边框，再加一条会互相打架。
+   已归档 = 一个值（文字+箭头），新建 = 一个动作（小框），形式自己表达二选一。 */
+.novel-line {
+  position: relative; /* 浮层定位基准 */
+  /*
+   * 必须自建层叠上下文并压过兄弟节点：`.chapter-cards` 有 `overflow-y: auto`，
+   * 会形成自己的层叠上下文，而它在 DOM 里排在后面。只给浮层设 z-index 是没用的
+   * ——那个 z-index 只在 `.novel-line` 内部生效，跨不到兄弟元素之上，
+   * 浮层会被章节卡片整片盖住。这里把整行抬起来才压得住。
+   */
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 28px;
   padding: 0 2px 8px;
 }
-.novel-pick {
+.novel-caption {
   flex: none;
-  max-width: 220px;
-  min-width: 0;
-  border: 1px solid var(--border-strong, var(--border));
-  border-radius: 10px;
-  background: var(--bg);
-  color: var(--fg-secondary);
-  font-size: 12.5px;
-  font-family: inherit;
-  padding: 6px 9px;
-  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  letter-spacing: 0.02em;
 }
-.title-input {
-  flex: 1;
+/* 已归档态：静态文字，hover 才浮出底色 —— 安静到几乎忘了它是可点的 */
+.novel-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
-  box-sizing: border-box;
-  border: 1px solid var(--border-strong, var(--border));
-  border-radius: 10px;
-  outline: none;
-  background: var(--bg);
+  max-width: 320px;
+  border: none;
+  background: none;
+  border-radius: 7px;
+  padding: 3px 6px;
+  margin-left: -2px;
+  color: var(--fg-secondary);
   font-size: 13px;
   font-family: inherit;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.novel-value:hover,
+.novel-value.open {
+  background: var(--bg-hover);
   color: var(--fg);
-  padding: 6px 10px;
+}
+.novel-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.novel-chev {
+  flex: none;
+  color: var(--fg-muted);
+  transition: transform 0.15s ease;
+}
+.novel-value.open .novel-chev {
+  transform: rotate(180deg);
+}
+/* 新建态：原地变成要打字的小框，这是本行唯一的边框 */
+.novel-new {
+  flex: 1;
+  min-width: 0;
+  max-width: 320px;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 8px;
+  outline: none;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+  font-family: inherit;
+  padding: 3px 8px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
-.title-input:focus {
+.novel-new:focus {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
+.novel-new.missing {
+  border-color: var(--danger, #e5484d);
+}
+.novel-new.missing::placeholder {
+  color: var(--danger, #e5484d);
+}
+.novel-back {
+  flex: none;
+  border: none;
+  background: none;
+  border-radius: 6px;
+  padding: 3px 6px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.novel-back:hover {
+  color: var(--accent);
+  background: var(--bg-hover);
+}
+.novel-warn {
+  flex: none;
+  font-size: 12px;
+  color: var(--warning, #b8860b);
+  cursor: help;
+}
+
+/* ---- 小说名浮层：搜索 + 列表 + 新建出口 ---- */
+.novel-pop {
+  position: absolute;
+  left: 0;
+  top: calc(100% - 2px);
+  z-index: 1;
+  width: 280px;
+  max-width: 90vw;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+}
+.novel-pop-search {
+  flex: none;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.novel-pop-search input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 8px;
+  outline: none;
+  background: var(--bg-subtle);
+  color: var(--fg);
+  font-size: 12.5px;
+  font-family: inherit;
+  padding: 6px 9px;
+}
+.novel-pop-search input:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+.novel-pop-list {
+  flex: 1;
+  min-height: 0;
+  max-height: 236px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.novel-pop-empty {
+  margin: 0;
+  padding: 14px 10px;
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+.novel-pop-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  background: none;
+  border-radius: 7px;
+  padding: 7px 9px;
+  color: var(--fg);
+  font-size: 13px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.novel-pop-item:hover,
+.novel-pop-item.active {
+  background: var(--bg-hover);
+}
+.novel-pop-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.novel-pop-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.novel-pop-new {
+  flex: none;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: none;
+  padding: 9px 12px;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.novel-pop-new:hover {
+  background: var(--accent-soft);
+}
+
 .composer-input {
   width: 100%;
   box-sizing: border-box;
