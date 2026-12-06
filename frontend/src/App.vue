@@ -31,21 +31,35 @@ import {
 import { theme, toggleTheme } from "./theme";
 
 const tab = ref<"generate" | "library" | "trash">("generate");
-const novelTitle = ref("测试小说");
+const novelTitle = ref("");
+
+/**
+ * 小说名下拉里的「新建」项。选它 = 自己输书名，此时才显示输入框；
+ * 选已归档小说时书名由选项决定，输入框隐藏（名字已经在选项里了，再输一遍是重复）。
+ */
+const NEW_NOVEL = "__new__";
+/** 当前选的是哪一本：已归档小说名，或 `NEW_NOVEL`。默认「未归档小说」。 */
+const pickedNovel = ref<string>(NEW_NOVEL);
 const content = ref("");
 
 /** 已归档小说：小说名输入框的候选项，name 是磁盘目录名（归档用的就是它） */
 const novelOptions = ref<NovelAssetSummary[]>([]);
 const novelListNotice = ref("");
 
-async function loadNovelOptions(initial = false) {
+async function loadNovelOptions() {
   try {
     const list = await listAssetNovels();
     // 最近更新的排前面，省得每次翻找
     novelOptions.value = [...list].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    // 仅首次加载：默认名还是占位值时落到最近用过的一本；刷新候选时不覆盖用户输入
-    if (initial && novelOptions.value.length && novelTitle.value === "测试小说") {
-      novelTitle.value = novelOptions.value[0].name;
+    // 选中的那本可能刚在资产库里被删掉：下拉里已经没有它，但 pickedNovel 还指着它，
+    // 于是下拉显示空白、发出去的书名却是个不存在的目录。回落到「未归档小说」，
+    // 让用户明确知道自己要重新选或重新输。
+    if (
+      pickedNovel.value !== NEW_NOVEL &&
+      !novelOptions.value.some((n) => n.name === pickedNovel.value)
+    ) {
+      pickedNovel.value = NEW_NOVEL;
+      novelTitle.value = "";
     }
     novelListNotice.value = "";
   } catch (e: unknown) {
@@ -55,7 +69,11 @@ async function loadNovelOptions(initial = false) {
 
 function onNovelPick(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  if (value) novelTitle.value = value;
+  pickedNovel.value = value;
+  // 选已归档小说 → 书名就是它；选「未归档」→ 清空交给用户自己输。
+  // 不清空的话，从已归档切到「未归档」时输入框里会留着上一本的名字，
+  // 用户以为要输新的、实际发出去的是旧书名。
+  novelTitle.value = value === NEW_NOVEL ? "" : value;
 }
 
 // 高级设置：默认全部走默认口径，用户不用管
@@ -203,7 +221,7 @@ const autoLoadable = computed(
 onMounted(async () => {
   // 窄屏默认收起节点条，展开时作为浮层覆盖，不挤压对话正文
   railCollapsed.value = window.innerWidth < 1320;
-  void loadNovelOptions(true);
+  void loadNovelOptions();
   void loadSessions();
   try {
     const res = await listSkills();
@@ -301,8 +319,16 @@ const untitledCards = computed(() =>
   chapterCards.value.filter((card) => card.content.trim() && !card.title.trim()),
 );
 
+/** 选了「未归档小说」却没输书名：挡在发送前，别落成「未命名小说」目录。 */
+const novelNameMissing = computed(
+  () => pickedNovel.value === NEW_NOVEL && !novelTitle.value.trim(),
+);
+
 const canSendAigc = computed(
-  () => chaptersPayload().length > 0 && untitledCards.value.length === 0,
+  () =>
+    chaptersPayload().length > 0 &&
+    untitledCards.value.length === 0 &&
+    !novelNameMissing.value,
 );
 const canSendChat = computed(() => chatDraft.value.trim().length > 0);
 const canSend = computed(() =>
@@ -1127,48 +1153,39 @@ async function purgeRemovedSession(id: string) {
           <!-- AIGC 制作：小说名 + 逐章卡片（标题与正文分开，标题由用户输入） -->
           <template v-else>
             <div class="title-row">
-              <span class="title-label">小说名</span>
               <select
                 class="novel-pick"
-                :value="novelOptions.some((n) => n.name === novelTitle) ? novelTitle : ''"
-                title="选择已归档小说"
+                :value="pickedNovel"
+                title="选择已归档小说，或新建一本"
                 @change="onNovelPick"
               >
-                <option value="" disabled>
-                  {{ novelOptions.length ? "选择已归档…" : "暂无归档" }}
-                </option>
+                <!-- 默认项：未归档 = 自己输书名。选它时右侧输入框出现，
+                     选已归档小说时输入框消失（名字由选项决定，不用再输一遍）。 -->
+                <option :value="NEW_NOVEL">未归档小说</option>
                 <option v-for="n in novelOptions" :key="n.name" :value="n.name">
-                  {{ n.title }} · {{ n.entries }} 项
+                  {{ n.title }}
                 </option>
               </select>
               <input
+                v-if="pickedNovel === NEW_NOVEL"
                 v-model="novelTitle"
                 class="title-input"
-                placeholder="输入新小说名，或从左侧选已归档"
+                :class="{ missing: novelNameMissing }"
+                placeholder="小说名"
               />
               <span v-if="novelListNotice" class="muted small" :title="novelListNotice">
                 候选加载失败
-              </span>
-              <span v-else-if="novelOptions.length" class="muted small">
-                {{ novelOptions.length }} 本已归档
               </span>
             </div>
 
             <div class="chapter-cards">
               <div v-for="(card, i) in chapterCards" :key="card.key" class="chapter-card">
                 <div class="chapter-head">
-                  <!-- 只显示位置序号，不显示「第N章」：标题完全由用户输入，
-                       这里写「第 1 章」会让人以为章节名就是它、或以为系统会补这个前缀 -->
-                  <span class="chapter-index">{{ i + 1 }}</span>
                   <input
                     v-model="card.title"
                     class="chapter-title"
                     :class="{ missing: card.content.trim() && !card.title.trim() }"
-                    :placeholder="
-                      card.content.trim() && !card.title.trim()
-                        ? '这一章还没填标题'
-                        : '章节标题，如「序章」「雨夜来客」'
-                    "
+                    placeholder="章节标题"
                   />
                   <button
                     class="chapter-remove"
@@ -1192,7 +1209,7 @@ async function purgeRemovedSession(id: string) {
                   v-model="card.content"
                   class="composer-input chapter-body"
                   rows="3"
-                  placeholder="这一章的原文，逐字粘贴即可"
+                  placeholder="原文"
                   @keydown="onKeydown"
                 ></textarea>
               </div>
@@ -1612,11 +1629,6 @@ async function purgeRemovedSession(id: string) {
   padding-bottom: 6px;
   border-bottom: 1px dashed var(--border);
 }
-.title-label {
-  font-size: 11.5px;
-  color: var(--fg-muted);
-  flex: none;
-}
 .novel-pick {
   flex: none;
   max-width: 220px;
@@ -2012,11 +2024,6 @@ button.gear:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-.chapter-index {
-  flex: none;
-  font-size: 11.5px;
-  color: var(--fg-muted);
 }
 .chapter-title {
   flex: 1;
