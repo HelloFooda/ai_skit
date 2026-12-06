@@ -1779,16 +1779,15 @@ async function purgeRemovedSession(id: string) {
   padding: 0 0 18px;
   background: var(--bg);
 }
-/* 输入区外框：边界用「实线 + 内阴影」两道，比单层 1px 更明确；
-   圆角 18px 与外框一致，避免内外两种弧度打架。 */
+/* 输入区外框：普通细边框 + 投影撑起层次。
+   之前加了内阴影想让边界「更清晰」，实际效果是像刻出来的——阴影读起来是
+   「凹陷」，而这里语义上应该是一个浮起来的输入面。去掉内阴影，靠投影即可。 */
 .composer-box {
-  border: 1px solid var(--border-strong, var(--border));
+  border: 1px solid var(--border);
   border-radius: 18px;
   padding: 10px;
   background: var(--bg);
-  box-shadow:
-    var(--shadow),
-    inset 0 1px 2px rgb(0 0 0 / 4%);
+  box-shadow: var(--shadow);
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer-box:focus-within {
@@ -2008,7 +2007,7 @@ async function purgeRemovedSession(id: string) {
 .composer-input {
   width: 100%;
   box-sizing: border-box;
-  border: 1px solid var(--border-strong, var(--border));
+  border: 1px solid transparent;
   border-radius: 12px;
   outline: none;
   resize: none;
@@ -2019,11 +2018,15 @@ async function purgeRemovedSession(id: string) {
   line-height: 1.75;
   font-family: inherit;
   color: var(--fg);
-  background: var(--bg);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  /* 外框是 --bg（白），这里必须比它**暗**一档才能看出是输入区。
+     章节卡片方向相反（卡片浅灰、输入框白），因为容器底色不同——
+     同一套「靠色差不用线」的思路，深浅方向由容器决定。 */
+  background: var(--bg-subtle);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 .composer-input:focus {
   border-color: var(--accent-border);
+  background: var(--bg);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .composer-input::placeholder {
@@ -2372,8 +2375,9 @@ button.gear:hover {
 }
 
 /* 章节卡片：标题与正文分开；标题由用户输入，顺序按卡片顺序。
-   标题和正文**各自有独立边界**（实线框 + 同色圆角），不靠留白分隔——
-   之前两者都是无边框透明块，整张卡看起来就是一片糊的，分不清哪里能点。 */
+   输入区靠**底色差**而不是描边来区分：卡片是 --bg-subtle（浅灰），
+   标题与正文用 --bg（白）自然浮出来。早先两者都是透明块，整张卡糊成一片；
+   后来改成满屏实线，又太生硬。底色差是这两者之间那个合适的点。 */
 .chapter-cards {
   display: flex;
   flex-direction: column;
@@ -2383,7 +2387,7 @@ button.gear:hover {
   overflow-y: auto;
 }
 .chapter-card {
-  border: 1px solid var(--border-strong, var(--border));
+  border: 1px solid var(--border);
   border-radius: 14px;
   padding: 9px;
   background: var(--bg-subtle);
@@ -2396,11 +2400,14 @@ button.gear:hover {
   align-items: center;
   gap: 7px;
 }
+/* 标题框：**不描边**，靠比卡片更浅的底色区分。
+   卡片底是 --bg-subtle（浅灰），输入框用 --bg（白）自然浮出来——
+   这比再加一圈线柔和，也不会和卡片边框重复。聚焦时才补边框。 */
 .chapter-title {
   flex: 1;
   min-width: 0;
   box-sizing: border-box;
-  border: 1px solid var(--border-strong, var(--border));
+  border: 1px solid transparent;
   border-radius: 10px;
   outline: none;
   background: var(--bg);
@@ -2438,7 +2445,7 @@ button.gear:hover {
 }
 .chapter-body {
   box-sizing: border-box;
-  border: 1px solid var(--border-strong, var(--border));
+  border: 1px solid transparent;
   border-radius: 10px;
   background: var(--bg);
   max-height: 22vh;
