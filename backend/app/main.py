@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from .api import assets, media, media_video, pipeline
+from .api import assets, media, media_video, pipeline, sessions
 from .api.errors import register_error_handlers
 from .observability.logging import configure_logging
 from .observability.middleware import RequestLoggingMiddleware
@@ -28,6 +28,7 @@ app.include_router(pipeline.router)
 app.include_router(assets.router)
 app.include_router(media.router)
 app.include_router(media_video.router)
+app.include_router(sessions.router)
 
 
 @app.get("/api/health")

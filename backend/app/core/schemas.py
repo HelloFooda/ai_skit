@@ -12,7 +12,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------- 资产三类（S2）
 
@@ -384,9 +384,13 @@ class ChapterOutput(BaseModel):
     truncated: bool = False
 
 
-# ---------------------------------------------------------------- 资产库清单与三态
+# ---------------------------------------------------------------- 资产库清单与两态
 
-PromptStatus = Literal["draft", "edited", "approved"]
+# 只有两态：`draft`（模板生成，重跑可覆盖）/ `edited`（人动过，重跑不覆盖）。
+# 「定稿」已取消——它原先的独立作用只有「归档时不覆盖」，而 `edited` 做的是同一件事，
+# 两个状态在保护逻辑里完全等价。用户要看的「完成度」由事实推导（已出图 / 已出完片），
+# 不靠人手工声明，见 `app/api/assets.py` 的 `production` 字段。
+PromptStatus = Literal["draft", "edited"]
 
 
 class PromptEntry(BaseModel):
@@ -397,9 +401,30 @@ class PromptEntry(BaseModel):
     category: str = Field(description="character / scene / prop")
     asset_name: str = Field(description="资产名，跨章合并后的唯一名")
     path: str = Field(description="相对小说目录的提示词文件路径")
-    status: PromptStatus = Field(default="draft", description="draft / edited / approved")
+    status: PromptStatus = Field(default="draft", description="draft / edited")
     body_hash: str = Field(default="", description="正文 sha256，判断模板版本是否变化")
     updated_at: str = Field(default="", description="最近更新时间（UTC ISO）")
+    has_image: bool = Field(
+        default=False,
+        description=(
+            "是否已出过设定图（`manifest.images[]` 里有该条目的记录）。"
+            "这是**事实**不是人工声明：取代原来的「定稿」，列表用它决定行是否标绿。"
+        ),
+    )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _migrate_legacy_approved(cls, value: object) -> object:
+        """存量兼容：老清单里的 `approved` 一律读成 `edited`。
+
+        定稿状态已取消，但磁盘上的 `_manifest.json` 可能还留着 `approved`。
+        不迁移会让 Pydantic 校验直接抛错，整个清单读不出来——资产库整本书消失，
+        比状态不准严重得多。`approved` 与 `edited` 在归档保护里本就等价
+        （都走「不覆盖主文件」分支），读成 `edited` 不丢任何语义。
+        """
+        if value == "approved":
+            return "edited"
+        return value
 
 
 class PromptDetail(PromptEntry):
@@ -620,12 +645,15 @@ class NovelAssetSummary(BaseModel):
     entries: int = Field(default=0)
     draft: int = Field(default=0)
     edited: int = Field(default=0)
-    approved: int = Field(default=0)
     chapters: int = Field(default=0, description="章节目录数（不在清单里，按磁盘统计）")
 
 
 class ChapterDoc(BaseModel):
-    """章节目录下的一份文档：`角色站位.md` / `分镜.md`。"""
+    """章节目录下的一份文档：`角色站位.md` / `分镜.md` / `视频提示词.md`。
+
+    `分镜.md` 与 `角色站位.md` 可人工编辑（`PUT /novels/{novel}/document`）；
+    `视频提示词.md` 有结构校验与清单状态，走 `PUT /video-prompts/{id}`。
+    """
 
     name: str = Field(description="文件名，含 .md 后缀")
     path: str = Field(description="相对小说目录的路径，如 章节/第1章/分镜.md")
@@ -643,14 +671,40 @@ class ChapterEntry(BaseModel):
     title: str = Field(description="章节目录名，如 第1章")
     path: str = Field(description="相对小说目录的路径，如 章节/第1章")
     docs: list[ChapterDoc] = Field(default_factory=list)
+    video_total: int = Field(
+        default=0,
+        description=(
+            "本章需要出片的**投产条目数**：视频提示词里的每个 MOTION/GROUP，"
+            "去掉被 GROUP 吸收的碎片镜（碎片镜不能独立投产，只能随组合生，"
+            "见 `video_service.preview` 的 group 提示）。"
+        ),
+    )
+    video_done: int = Field(default=0, description="上述条目里已出过片的数量")
+    videos_complete: bool = Field(
+        default=False,
+        description=(
+            "本章是否已全部出片（`video_total > 0 且 video_done == video_total`）。"
+            "取代原来的「定稿」，是**事实**不是人工声明。"
+        ),
+    )
 
 
 class AssetDocument(BaseModel):
-    """任意一份归档 Markdown 的正文（章节文档只读用）。"""
+    """任意一份归档 Markdown 的正文（章节文档读写共用）。"""
 
     path: str = Field(description="相对小说目录的路径")
     name: str = Field(description="文件名")
     body: str = Field(default="", description="文件正文")
+
+
+class AssetDocumentSaveRequest(BaseModel):
+    """`PUT /api/assets/novels/{novel}/document?path=` 的请求体。
+
+    章节文档是长文（实测一份分镜约 10KB），上限给足；真正的长度闸门在
+    `asset_store.MAX_DOCUMENT_CHARS`，这里只挡明显异常的巨块。
+    """
+
+    body: str = Field(max_length=200_000, description="编辑后的完整 Markdown 正文")
 
 
 class PromptSaveRequest(BaseModel):
@@ -840,7 +894,7 @@ class VideoPromptResponse(BaseModel):
     video_id: str = Field(default="", description="清单里的稳定 id（vp-...），编辑/定稿按它寻址")
     path: str = Field(default="", description="落盘相对路径；未落盘为空")
     written: bool = False
-    skipped_reason: str = Field(default="", description="未落盘原因（edited/approved 保护等）")
+    skipped_reason: str = Field(default="", description="未落盘原因（edited 保护、机检阻断等）")
     mock: bool = False
     llm_calls: int = 0
     prompt_version: str = ""
@@ -1100,12 +1154,18 @@ class ArchiveReport(BaseModel):
     )
     image_prompts_written: int = Field(default=0, description="本次实际写入主文件的提示词文档数")
     prompts_skipped: int = Field(
-        default=0, description="因 edited/approved 被跳过覆盖、改写对照副本的提示词数"
+        default=0, description="因 edited 被跳过覆盖、改写对照副本的提示词数"
     )
     prompt_draft: int = Field(default=0, description="归档后 draft 状态的提示词总数")
     prompt_edited: int = Field(default=0, description="归档后 edited 状态的提示词总数")
-    prompt_approved: int = Field(default=0, description="归档后 approved 状态的提示词总数")
     chapters: int = Field(default=0, description="落了站位或分镜的章数")
+    chapter_docs_kept: int = Field(
+        default=0,
+        description=(
+            "因已存在且内容不同而未覆盖的章节文档数（角色站位/分镜）。"
+            "这些新内容改写到了 <名称>.generated.md 对照副本，主文件保持原样。"
+        ),
+    )
     errors: list[str] = Field(default_factory=list, description="局部失败说明；非空表示部分落盘")
 
 
@@ -1136,3 +1196,87 @@ def chapter_output(item: dict) -> ChapterOutput:
     不必逐字段手搬——少一处改字段忘记同步的地方。
     """
     return ChapterOutput.model_validate({**item, **item["package"].model_dump()})
+
+
+# ---------------------------------------------------------------- 会话（M12）
+
+class SessionMessage(BaseModel):
+    """一条会话消息。`kind` 决定 `meta` 的形状：
+
+    - `text`：正文在 `content`；AIGC 的用户消息额外带 `meta.chapters`（标题 + 字数）
+    - `steps`：进度步骤在 `meta.steps`
+    - `result`：**只存指针**（`meta.novel_title` / `run_id` / `chapters` / `counts`），
+      不含任何生成产物正文——回看时正文从 `assets/` 读，因此不会与磁盘冲突
+    - `error`：错误文案在 `content`
+    """
+
+    seq: int
+    role: Literal["user", "assistant"]
+    kind: Literal["text", "steps", "result", "error"]
+    mode: Literal["chat", "aigc"]
+    content: str = ""
+    meta: dict = Field(default_factory=dict)
+    created_at: str
+
+
+class SessionSummary(BaseModel):
+    """列表行。`messages` 是**条数**，不是列表——详情见 `SessionDetail`。"""
+
+    id: str
+    title: str
+    created_at: str = ""
+    updated_at: str = ""
+    novel: str = ""
+    chapters: int = 0
+    messages: int = 0
+    deleted_at: str | None = None
+
+
+class SessionDetail(BaseModel):
+    """会话详情。**不继承 `SessionSummary`**：父类的 `messages` 是条数（int），
+    这里要的是消息列表（list），同名不同类型在 Pydantic 里无法覆写。
+    列表接口用 `SessionSummary`，详情接口用 `SessionDetail`（`message_count` + `messages`）。
+    """
+
+    id: str
+    title: str
+    created_at: str = ""
+    updated_at: str = ""
+    novel: str = ""
+    chapters: int = 0
+    message_count: int = 0
+    deleted_at: str | None = None
+    messages: list[SessionMessage] = Field(default_factory=list)
+
+
+class SessionCreateRequest(BaseModel):
+    title: str = Field(default="新会话", max_length=120)
+
+
+class SessionRenameRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+class SessionMessageRequest(BaseModel):
+    """追加一条消息。`mode` 限定两个值——前端写错模式要在 422 挡住，
+    而不是落库后才发现列表里混进一条没法渲染的消息。"""
+
+    role: Literal["user", "assistant"]
+    kind: Literal["text", "steps", "result", "error"]
+    mode: Literal["chat", "aigc"]
+    content: str = Field(default="", max_length=200_000)
+    meta: dict = Field(default_factory=dict)
+
+
+class SessionChatRequest(BaseModel):
+    """自由对话一轮的输入。"""
+
+    text: str = Field(min_length=1, max_length=20_000, description="用户问题，逐字不改")
+
+
+class SessionDeleteResult(BaseModel):
+    """删除/恢复/彻底删除的回告。`trash_path` 只在软删除时有值。"""
+
+    id: str
+    trash_path: str = ""
+    files: int = 0
