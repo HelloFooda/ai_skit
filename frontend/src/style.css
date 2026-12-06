@@ -14,6 +14,8 @@
   --accent: #0c447c;
   --accent-contrast: #fff;
   --accent-soft: #e8f0f9;
+  /* 聚焦光晕：半透明才像"光"，不透明的 --accent-soft 画出来是一圈实色环 */
+  --accent-ring: rgb(12 68 124 / 14%);
   --danger: #c33;
   --danger-border: #f0c9c9;
   --danger-soft: #fdecec;
@@ -48,6 +50,7 @@
   --accent: #66a9ef;
   --accent-contrast: #0d1420;
   --accent-soft: rgba(102, 169, 239, 0.14);
+  --accent-ring: rgb(102 169 239 / 22%);
   --danger: #ff7b7b;
   --danger-border: #5c3338;
   --danger-soft: rgba(255, 123, 123, 0.13);

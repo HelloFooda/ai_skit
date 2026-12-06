@@ -981,7 +981,12 @@ async function purgeRemovedSession(id: string) {
 
     <template #main>
       <template v-if="tab === 'generate'">
-      <div ref="threadEl" class="thread" @scroll.passive="onThreadScroll">
+      <div
+        ref="threadEl"
+        class="thread"
+        :class="{ 'rail-open': !assetDrawerResult && !railCollapsed }"
+        @scroll.passive="onThreadScroll"
+      >
         <div v-for="m in messages" :id="msgDomId(m.id)" :key="m.id" class="msg" :class="m.role">
           <div v-if="m.role === 'assistant'" class="avatar" aria-hidden="true">AI</div>
           <div class="bubble">
@@ -1328,6 +1333,8 @@ async function purgeRemovedSession(id: string) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* 默认不留右侧空间；节点条展开时才让出它的宽度（见 .thread.rail-open）。
+     恒定留白会让收起态白掉 200px，窄屏尤其难受。 */
   padding: 22px 2px 26px;
   display: flex;
   flex-direction: column;
@@ -1338,6 +1345,12 @@ async function purgeRemovedSession(id: string) {
    * 需要平滑时由调用方显式传 behavior，不全局开。
    */
 }
+/* 节点条展开：右侧让出 172px 浮层 + 两侧 16px 间距。
+   收起态只剩一个小胶囊，不需要让位。 */
+.thread.rail-open {
+  padding-right: 204px;
+}
+
 .msg {
   display: flex;
   gap: 10px;
@@ -1452,18 +1465,20 @@ async function purgeRemovedSession(id: string) {
 }
 
 /* ---- 提问节点条 ---- */
+/* 提问节点条：抬到**右上角**。原先垂直居中，正好压在对话正文的视线落点上；
+   挪到右上后贴住主区边缘，不遮挡正在读的内容，也让「回到最新」始终够得着。 */
 .node-rail {
   position: fixed;
   right: 16px;
-  top: 50%;
-  transform: translateY(-50%);
+  top: 16px;
   z-index: 5;
   width: 172px;
-  max-height: calc(100vh - 150px);
+  /* 顶部已占 16px，底部再留 16px，中间才是可用高度 */
+  max-height: calc(100vh - 32px);
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 14px;
   background: var(--bg-subtle);
   box-shadow: var(--shadow);
   overflow: hidden;
@@ -1611,61 +1626,81 @@ async function purgeRemovedSession(id: string) {
   padding: 0 0 18px;
   background: var(--bg);
 }
+/* 输入区外框：边界用「实线 + 内阴影」两道，比单层 1px 更明确；
+   圆角 18px 与外框一致，避免内外两种弧度打架。 */
 .composer-box {
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 10px 12px 8px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 18px;
+  padding: 10px;
   background: var(--bg);
-  box-shadow: var(--shadow);
-  transition: border-color 0.15s ease;
+  box-shadow:
+    var(--shadow),
+    inset 0 1px 2px rgb(0 0 0 / 4%);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 .composer-box:focus-within {
   border-color: var(--accent-border);
+  box-shadow:
+    var(--shadow),
+    0 0 0 3px var(--accent-ring);
 }
 .title-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding-bottom: 6px;
-  border-bottom: 1px dashed var(--border);
+  padding: 0 2px 8px;
 }
 .novel-pick {
   flex: none;
   max-width: 220px;
   min-width: 0;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--bg-subtle);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 10px;
+  background: var(--bg);
   color: var(--fg-secondary);
-  font-size: 12px;
+  font-size: 12.5px;
   font-family: inherit;
-  padding: 3px 6px;
+  padding: 6px 9px;
   cursor: pointer;
 }
 .title-input {
   flex: 1;
   min-width: 0;
-  border: none;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 10px;
   outline: none;
-  background: transparent;
+  background: var(--bg);
   font-size: 13px;
   font-family: inherit;
-  color: var(--fg-secondary);
-  padding: 2px 0;
+  color: var(--fg);
+  padding: 6px 10px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.title-input:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .composer-input {
   width: 100%;
   box-sizing: border-box;
-  border: none;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
   outline: none;
   resize: none;
   max-height: 30vh;
   overflow-y: auto;
-  padding: 9px 0 4px;
+  padding: 10px 12px;
   font-size: 14px;
   line-height: 1.75;
   font-family: inherit;
   color: var(--fg);
+  background: var(--bg);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.composer-input:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .composer-input::placeholder {
   color: var(--placeholder);
@@ -1828,6 +1863,13 @@ button.gear:hover {
   padding: 9px 12px;
   font-size: 12.5px;
   line-height: 1.6;
+}
+@media (max-width: 1100px) {
+  /* 主区不够宽时节点条改为浮在正文之上，不再挤占正文宽度：
+     172px 的浮层在窄屏上会把正文压成一列字，比重叠更难读。 */
+  .thread.rail-open {
+    padding-right: 2px;
+  }
 }
 @media (max-width: 720px) {
   .hint-grid {
@@ -2005,36 +2047,48 @@ button.gear:hover {
   box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
 }
 
-/* 章节卡片：标题与正文分开；标题由用户输入，顺序按卡片顺序 */
+/* 章节卡片：标题与正文分开；标题由用户输入，顺序按卡片顺序。
+   标题和正文**各自有独立边界**（实线框 + 同色圆角），不靠留白分隔——
+   之前两者都是无边框透明块，整张卡看起来就是一片糊的，分不清哪里能点。 */
 .chapter-cards {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 8px 0 2px;
+  gap: 10px;
+  padding: 4px 0 2px;
   max-height: 40vh;
   overflow-y: auto;
 }
 .chapter-card {
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  padding: 7px 9px 4px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 14px;
+  padding: 9px;
   background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
 }
 .chapter-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 .chapter-title {
   flex: 1;
   min-width: 0;
-  border: none;
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 10px;
   outline: none;
-  background: transparent;
+  background: var(--bg);
   color: var(--fg);
   font-size: 13px;
   font-family: inherit;
-  padding: 2px 0;
+  padding: 7px 10px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.chapter-title:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .chapter-title::placeholder {
   color: var(--placeholder);
@@ -2059,8 +2113,18 @@ button.gear:hover {
   cursor: default;
 }
 .chapter-body {
+  box-sizing: border-box;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 10px;
+  background: var(--bg);
   max-height: 22vh;
   font-size: 13px;
+  padding: 8px 10px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.chapter-body:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .add-chapter {
   align-self: flex-start;
