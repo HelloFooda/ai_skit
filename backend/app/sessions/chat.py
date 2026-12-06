@@ -236,10 +236,14 @@ def stream_chat(
     连接中断而不是一条错误消息。
     """
     messages = [*build_context(history), {"role": "user", "content": text}]
-    agent = build_chat_agent()
     collected: list[str] = []
     tools_used: list[dict] = []
     try:
+        # `build_chat_agent()` 必须在 try 内：装配失败（缺凭据、provider 配置错）
+        # 若发生在 try 外，异常会穿过生成器直接冒到路由层，SSE 变成「200 + 空 body」——
+        # 前端 `readSse` 读到 EOF 正常返回、`onDone` 永不触发，气泡永远停在空白，
+        # 历史里连用户那句提问都不会落库。实测过这条路径。
+        agent = build_chat_agent()
         for mode, chunk in agent.stream({"messages": messages}, stream_mode=["messages", "updates"]):
             if mode == "messages":
                 # `stream_mode="messages"` 会从**所有**节点产出 chunk，包括工具节点。
@@ -274,4 +278,8 @@ def stream_chat(
         logger.bind(event="chat_stream_error", run_id=run_id, error=str(exc)).exception(
             "chat stream failed"
         )
-        yield "error", {"message": f"{type(exc).__name__}: {exc}"}
+        # 外发只给分类文案，**异常详情只进日志**。
+        # `f"{type(exc).__name__}: {exc}"` 会把内部路径、端点、凭据片段原样送到前端，
+        # 而且这条 message 还会落进会话文件长期留存——与本模块
+        # `_tool_error_to_model` 的「内部错误不该被序列化给最终用户」自相矛盾。
+        yield "error", {"message": "对话服务暂时不可用，请稍后重试"}

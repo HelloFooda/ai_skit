@@ -879,6 +879,20 @@ class VideoPromptEntry(BaseModel):
     updated_at: str = Field(default="")
     items: list[VideoPromptItem] = Field(default_factory=list)
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def _migrate_legacy_approved(cls, value: object) -> object:
+        """存量兼容：老清单里的 `approved` 一律读成 `edited`。
+
+        与 `PromptEntry._migrate_legacy_approved` 同一口径，**不能只给提示词条目加**：
+        定稿取消前 `video_prompts[].status` 也写过 `approved`。漏了这层，一份老清单
+        会让 `AssetManifest` 整体校验失败 → `list_chapters` 抛「清单损坏」→
+        资产库里这本书直接不显示。实测过。
+        """
+        if value == "approved":
+            return "edited"
+        return value
+
 
 class VideoPromptDetail(VideoPromptEntry):
     """单份《视频提示词.md》全文 + 模板对照副本。"""
@@ -1327,9 +1341,20 @@ class SessionMessageRequest(BaseModel):
 
 
 class SessionChatRequest(BaseModel):
-    """自由对话一轮的输入。"""
+    """自由对话一轮的输入。
+
+    `min_length=1` 管不到 `"   \n  "`——空白提问会落成一条空白用户消息，还会白烧
+    一次模型调用（`ChapterInput` 已经踩过同一个坑并显式校验）。正文本身**不 strip**：
+    用户可能故意用空格对齐，那属于内容。
+    """
 
     text: str = Field(min_length=1, max_length=20_000, description="用户问题，逐字不改")
+
+    @model_validator(mode="after")
+    def _text_not_blank(self) -> "SessionChatRequest":
+        if not self.text.strip():
+            raise ValueError("提问不能是空白")
+        return self
 
 
 class SessionDeleteResult(BaseModel):

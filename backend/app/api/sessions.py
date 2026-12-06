@@ -165,7 +165,22 @@ async def chat_stream(session_id: str, req: SessionChatRequest):
     if run_id == "-":
         run_id = new_request_id()
 
+    def _persist(message: dict) -> None:
+        """落一条消息。失败只记日志——落库是副作用，不该让已发出的流变成 500。"""
+        try:
+            service.append_message(None, session_id, **message)
+        except Exception as exc:  # noqa: BLE001
+            logger.bind(event="chat_persist_error", run_id=run_id, error=str(exc)).exception(
+                "chat persist failed"
+            )
+
     async def events():
+        # **用户消息在开流前就落库**：用户点「停止」（前端 abort）或网络断开时，
+        # 下面的 `async for` 会因生成器被关闭而中断，写在流末尾的落库代码根本不执行——
+        # 实测用户那句提问会从历史里彻底消失，下次进来看到「我说过话但历史没有」。
+        # 助手消息仍然等模型输出完整后再写，避免半截回复进历史。
+        _persist({"role": "user", "kind": "text", "mode": "chat", "content": req.text})
+
         content = ""
         meta: dict = {}
         failed = ""
@@ -179,34 +194,19 @@ async def chat_stream(session_id: str, req: SessionChatRequest):
                 failed = payload.get("message", "对话失败")
             yield _sse(kind, payload)
 
-        # 落库放在流末尾：模型输出完整后一次性写，避免半截回复进历史。
-        # 失败时也记一条 assistant 消息（kind=error），用户回看能看到当时出过错。
-        try:
-            service.append_message(
-                None, session_id, role="user", kind="text", mode="chat", content=req.text
+        if failed:
+            _persist(
+                {"role": "assistant", "kind": "error", "mode": "chat", "content": failed}
             )
-            if failed:
-                service.append_message(
-                    None,
-                    session_id,
-                    role="assistant",
-                    kind="error",
-                    mode="chat",
-                    content=failed,
-                )
-            else:
-                service.append_message(
-                    None,
-                    session_id,
-                    role="assistant",
-                    kind="text",
-                    mode="chat",
-                    content=content,
-                    meta=meta,
-                )
-        except Exception as exc:  # noqa: BLE001 - 落库失败不该让已经发出的流变成 500
-            logger.bind(event="chat_persist_error", run_id=run_id, error=str(exc)).exception(
-                "chat persist failed"
+        else:
+            _persist(
+                {
+                    "role": "assistant",
+                    "kind": "text",
+                    "mode": "chat",
+                    "content": content,
+                    "meta": meta,
+                }
             )
 
     return StreamingResponse(

@@ -37,6 +37,7 @@ import json
 import os
 import re
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ..core.config import settings
@@ -153,29 +154,64 @@ def save_session(root: str | Path | None, session: dict, index: dict) -> None:
     save_index(root, index)
 
 
+#: 回收站文件名里的分隔符。与 `service.TRASH_SEP` 同值——store 不 import service
+#: （service 依赖 store，反向会循环），这个字符只在两处出现，改动要一起改。
+_TRASH_SEP = "~"
+
+
 def rebuild_index(root: str | Path | None = None) -> dict:
-    """扫 `_sessions/*.json` 重建索引，跳过损坏文件。
+    """扫 `_sessions/*.json` 与 `_sessions/_trash/*.json` 重建索引，跳过损坏文件。
 
     用于索引丢失、手工拷入会话文件、或索引与磁盘不一致的场景。
     按 `updated_at` 倒序，与列表页的展示顺序一致。
+
+    **必须同时扫回收站**：只扫活会话的话，索引一丢，回收站里的会话就永久失联——
+    文件还在磁盘上，但列表看不到、`restore` 报「没有这个会话」、`purge` 也删不掉。
+    这正好是「索引丢失后用户以为全丢了」的反面：回收站成了单向黑洞。
+    回收站文件名形如 `<时间戳>~<id>~<标题>.json`，id 从文件名反解。
     """
     base = sessions_dir(root)
     rows: list[dict] = []
-    if base.is_dir():
-        for path in sorted(base.glob("*.json")):
-            if path.name == INDEX_NAME:
-                continue
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(payload, dict) or not payload.get("id"):
-                continue
-            rows.append(_summary(payload))
+    for path, deleted in _index_sources(base):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict) or not payload.get("id"):
+            continue
+        row = _summary(payload)
+        if deleted and not row.get("deleted_at"):
+            # 回收站文件里的 deleted_at 可能缺失（手工挪进来的），按文件名补一个
+            row["deleted_at"] = _trash_stamp(path.name)
+        rows.append(row)
     rows.sort(key=lambda r: r.get("updated_at", ""), reverse=True)
     index = {"version": INDEX_VERSION, "sessions": rows}
     save_index(root, index)
     return index
+
+
+def _index_sources(base: Path):
+    """产出 `(路径, 是否在回收站)`。"""
+    if not base.is_dir():
+        return
+    for path in sorted(base.glob("*.json")):
+        if path.name == INDEX_NAME:
+            continue
+        yield path, False
+    trash = base / TRASH_DIR
+    if trash.is_dir():
+        for path in sorted(trash.glob("*.json")):
+            yield path, True
+
+
+def _trash_stamp(name: str) -> str:
+    """从 `<YYYYMMDD-HHMMSS>~<id>~<标题>.json` 取时间戳，转成 ISO 便于排序。"""
+    stamp = name.split(_TRASH_SEP, 1)[0]
+    try:
+        parsed = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=UTC)
+    except ValueError:
+        return ""
+    return parsed.isoformat()
 
 
 def _summary(session: dict) -> dict:
