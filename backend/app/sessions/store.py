@@ -80,19 +80,23 @@ def session_path(root: str | Path | None, session_id: str) -> Path:
 def _atomic_write(path: Path, text: str) -> None:
     """临时文件 + `os.replace`：要么完整写入，要么原文件不动。
 
-    不 import `asset_store._atomic_write`（私有函数，跨模块借用会让两个包互相绑死），
-    实现保持同一套语义即可。
+    与 `asset_store._atomic_write` 同一套语义（`mkstemp` + `os.fdopen` 而非
+    `NamedTemporaryFile`，后者在 Windows 上文件句柄未关闭时无法 replace）。
+    不直接 import 那个私有函数：跨模块借用私有名会让两个包互相绑死。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", dir=str(path.parent), prefix=".tmp", delete=False
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=".session-", suffix=".tmp", dir=str(path.parent)
     )
     try:
-        with handle as stream:
-            stream.write(text)
-        os.replace(handle.name, path)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
     except BaseException:
-        Path(handle.name).unlink(missing_ok=True)
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
         raise
 
 
