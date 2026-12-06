@@ -103,6 +103,7 @@ Markdown 一行折成两三个字，三块并排不是「同屏对照」而是�
 | 搜索框高 220px | 树栏是 flex column，子项默认拉伸 | 行内控件放进 `.bar-row`（`display: flex`），再给 `.icon-btn { flex: none }` 钉住图标宽度 |
 | 树栏按钮竖排占半屏 | 按钮直接放在 `flex-direction: column` 的 `.bar` 里 | 文字按钮改图标并归入 `.bar-row`，与同行控件横排 |
 | 长条目名折成三行 | `.entry-dir` 没有截断规则 | `overflow: hidden; text-overflow: ellipsis; white-space: nowrap` |
+| 节点条压住正文 | 原先是 `top: 50%` + `translateY(-50%)` 垂直居中，正好落在阅读视线中央 | 抬到**右上角**（`top: 16px`）；正文右侧按状态让位——展开时 `.thread.rail-open { padding-right: 204px }`（172px 浮层 + 两侧 16px），收起时不留白。1100px 以下改为重叠不挤压：窄屏让出 172px 会把正文压成一列字，比浮层盖住更难读 |
 
 ## 组件逻辑（App.vue）
 
@@ -110,7 +111,10 @@ Markdown 一行折成两三个字，三块并排不是「同屏对照」而是�
 
 | 状态 | 作用 |
 | --- | --- |
-| `novelTitle` / `content` | 小说名独立输入；章节标题与正文同框，可贴多章 |
+| `novelTitle` / `content` | 小说名（幽灵行 + 浮层选择，见下）；`content` 是旧单框路径的正文，结构化输入已不用它 |
+| `composerMode` | 输入模式 `chat` / `aigc`，记 `localStorage` 的 `composer-mode` |
+| `chapterCards` / `chatDraft` | AIGC 的章节卡片数组、自由对话草稿，两种模式互不清空 |
+| `novelOptions` / `pickedNovel` | 已归档小说候选；`novelCreating` 区分「选已有」与「新建」两态 |
 | `showAdvanced` | 高级设置开关，默认关闭，全部走后端默认口径 |
 | `characterHint` / `propHint` / `sceneHint` | 三类资产的补充要求，分别送后端对应字段 |
 | `mode` | 多章模式：`auto` / `assets_only` / `per_type`；`visual_only` 不适用 |
@@ -120,7 +124,7 @@ Markdown 一行折成两三个字，三块并排不是「同屏对照」而是�
 | `loading` / `error` / `novelResult` | 请求状态与按章结果 |
 | `activeChapter` / `current` | 当前选中的章号与对应产出，结果区所有五类卡片都读 `current` |
 | `questions` / `activeNodeId` / `railCollapsed` | 提问节点条：每条用户提问一个锚点，点击滚回该次对话开头 |
-| `sessions` / `sessionGroups` / `activeSessionId` | 会话列表（前端预留，后端接口待补，见 PRD FR-20b） |
+| `sessions` / `sessionGroups` / `activeSessionId` | 会话列表，后端已落地（`assets/_sessions/`，见 PRD FR-20b） |
 
  mounting 时调 `listSkills()` 拉菜单，按「是否自动装载」排序：显式声明类别的排前面，`manual` 的排后面。前端默认不过滤，全部可见，方便手动点名装载。
 
@@ -151,7 +155,7 @@ chatStream(id, text, handlers): Promise<void>        // 自由对话 SSE
 
 **多章请求字段**：`novel_title` 必填；`chapters`（结构化）与 `content`（旧路径）二选一，`chapters` 优先。其余可选——`character_hint` / `prop_hint` / `scene_hint`、`mode`、`target_duration`、`max_groups`、`skills`、`scene_filter`。
 
-- `chapters: ChapterInput[]`（`{title, content}`）：标题只写名字，序号由后端补。**正文逐字不改**。
+- `chapters: ChapterInput[]`（`{title, content}`）：标题由用户输入，**后端一个字都不改**。**正文逐字不改**。
 - `content`（旧路径）：章节标题必须独占一行且以「第X章」开头，否则后端返回 422；正文里随口提到的章号不会误切。
 - 两者都给时以 `chapters` 为准，后端在响应 `warnings[]` 里说明「已忽略 content」——不静默丢弃。
 
@@ -180,6 +184,31 @@ chatStream(id, text, handlers): Promise<void>        // 自由对话 SSE
 | 自由对话 | 一个文本框 | `POST /api/sessions/{id}/chat`（SSE） | 自然语言回答 |
 | AIGC 制作 | 小说名 + 章节卡片 | `generate-novel/stream`（SSE） | 五类结构化产物 |
 
+### 模式切换用图标
+
+两个 26×26 图标按钮（气泡 = 对话，星芒 = AIGC），放在「高级设置」齿轮**右边**，同一行。选中态用 `--accent` 着色 + 抬升底色 + 细阴影。
+
+早先是独占一行的大按钮（`.mode-switch`，两个 flex:1 的宽按钮）。它把输入区顶部占掉一整行，而模式切换是低频操作——用户通常连续用同一种模式，不需要每次都看到这么大的入口。文案移到 `title` + `aria-label`，悬停可见。
+
+### 小说名：幽灵行 + 浮层
+
+小说名不是控件，是「这本书叫什么」的**题注**，所以这一行**不描边**。
+
+```
+ 小说  某小说 ⌄                    ← 已归档态：一个值
+ 小说  ┌──────────────┐  选已有    ← 新建态：一个动作
+       │ 输入小说名    │
+       └──────────────┘
+```
+
+- **为什么不用原生 `<select>`**：它的箭头由操作系统绘制，圆角/描边/字体度量跟旁边输入框对不上；更关键的是 `select + input` 并排会让两个控件**抢「这本书叫什么」的解释权**——用户得先读懂「这两个框什么关系」才能操作。
+- **换形态而非换状态**：已归档 = 一个值（静态文字 + 自绘箭头）；新建 = 一个动作（要你打字的框）。形式自己表达二选一，不需要额外文案。
+- **浮层**：点书名弹出，顶部搜索框（输入即过滤）、中间列表、底部固定「＋ 新建小说」出口。几十本时靠搜索，出口不会因列表变长被挤走。
+- **键盘**：↑↓ 移动高亮、Enter 选中（无高亮时把搜索词当新书名）、Esc 关闭、点浮层外关闭。丢掉原生 select 就丢掉了浏览器送的键盘导航，这部分要自己写。
+- **层级坑**：`.chapter-cards` 有 `overflow-y: auto`，会自建层叠上下文，而它在 DOM 里排在小说名行**后面**。只给浮层设 `z-index` 没用（那只在 `.novel-line` 内部生效），必须把整行抬起来（`.novel-line { z-index: 30 }`），浮层自身降到 `z-index: 1`。
+- **焦点坑**：按 Enter 走「新建」分支时浮层关闭，若不等 `nextTick` 就把焦点送进新建输入框，光标会留在已消失的搜索框上——用户按了回车却打不了字。
+- **失效回落**：选中的小说在资产库里被删掉后，`loadNovelOptions()` 检测到候选里已无此书就回落到新建态并清空名字，避免界面显示一个不存在的书名、发出去却建出同名目录。
+
 ### 章节卡片
 
 小说名 / 章节标题 / 正文三者分开，用户不用手打「第一章：」：
@@ -188,11 +217,31 @@ chatStream(id, text, handlers): Promise<void>        // 自由对话 SSE
 interface ChapterCard { key: number; title: string; content: string }
 ```
 
-- **标题完全由用户输入**，一个字都不改。卡片头只显示位置序号（`1` `2` `3`），**不显示「第 N 章」**——那会让人以为章节名就是它、或以为系统会补这个前缀。
+- **标题完全由用户输入**，一个字都不改。卡片头**既不显示位置序号也不显示「第 N 章」**——序号会让人以为章节名就是它、或以为系统会补这个前缀；位置已经由卡片上下顺序表达，再标一遍是噪音。
 - **标题必填**：有正文却没标题时输入框标红、发送按钮禁用。留空会落成「未命名章节」，用户在资产库里认不出是哪一章。
 - **顺序 = 卡片顺序**，也就是落盘后的目录创建时间。不解析标题猜序号：「序章」「楔子」这类节名无法归类，任何按标题排序的方案都会把它们排错。
 - **提交时丢掉全空卡片**：用户点了几次「+ 添加章节」又没填，不该占一个章节位（`chaptersPayload()` 过滤 `content.trim()`）。
 - **至少保留一张**：删到空会让输入区变成一片空白，用户不知道下一步该点什么。
+- **占位文案只写字段名**：标题框是「章节标题」、正文框是「原文」，不带示例和操作说明。早先写「章节标题，如「序章」「雨夜来客」」「这一章的原文，逐字粘贴即可」，两个框各挂一句长文案，读起来比字段本身还重。
+
+### 输入区视觉规范（边界与层次）
+
+输入区由「外框 → 卡片 → 输入框」三层嵌套组成。**只有容器画边框，输入框靠底色差区分**——这是两轮返工后定下的口径。
+
+| 元素 | 边框 | 底色 | 圆角 |
+| --- | --- | --- | --- |
+| 输入区外框 `.composer-box` | `1px --border` | `--bg`（白） | 18px |
+| 对话输入框 `.composer-input` | `transparent` | `--bg-subtle`（浅灰） | 12px |
+| 章节卡片 `.chapter-card` | `1px --border` | `--bg-subtle` | 14px |
+| 章节标题/正文 | `transparent` | `--bg`（白） | 10px |
+
+**两个方向是相反的，这是有意的**：对话输入框比容器**暗**（凹进白框），章节输入框比容器**亮**（浮出浅灰卡）。因为容器底色不同——同一套「靠色差不用线」的思路，深浅方向由容器决定。深色主题下 `#15181d` / `#1e2229` 同样一暗一亮，两个方向都成立，**不需要主题特判**。
+
+**圆角嵌套**：外层圆角 − 内层圆角 = 4~6px，且小于该层内边距。内层弧度明显小于外层，看起来才是「嵌在里面」；两者接近会像两块叠在一起的板。
+
+**聚焦态**统一 `border-color: --accent-border` + `box-shadow: 0 0 0 3px var(--accent-ring)`。`--accent-ring` 是**半透明**的（浅色 `rgb(12 68 124 / 14%)`、深色 `rgb(102 169 239 / 22%)`），专门给光晕用；别拿 `--accent-soft` 代替，它浅色下是 `#e8f0f9` 不透明色，画出来是一圈实色环，不像光。
+
+> **两轮返工的教训**：第一版所有输入框都是 `border: none; background: transparent`，整张卡糊成一片、分不清哪里能点；第二版改成满屏 `--border-strong`（`#ccc`）实线 + 外框加 `inset` 内阴影，用户反馈「太刻意清晰了」。内阴影尤其错——它读起来是「凹陷」，而输入区语义上应该是一个浮起来的面。**底色差 + 只给容器描边**是这两者之间那个合适的点。
 
 ### 会话列表接线
 
