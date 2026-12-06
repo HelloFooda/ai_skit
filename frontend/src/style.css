@@ -27,6 +27,10 @@
   --shadow: 0 2px 10px rgba(16, 24, 40, 0.04);
   --drawer-shadow: -2px 0 12px rgba(0, 0, 0, 0.08);
   --mask: rgba(0, 0, 0, 0.28);
+  /* 三栏布局尺寸：图标条 / 二级面板 / 圆角 */
+  --rail-w: 56px;
+  --side-w: 300px;
+  --radius: 8px;
 }
 
 :root[data-theme="dark"] {
@@ -57,15 +61,26 @@
   --shadow: 0 2px 10px rgba(0, 0, 0, 0.3);
   --drawer-shadow: -2px 0 12px rgba(0, 0, 0, 0.45);
   --mask: rgba(0, 0, 0, 0.55);
+  --rail-w: 56px;
+  --side-w: 300px;
+  --radius: 8px;
 }
 
-/* 全局重置：对话页用整屏高度，去掉浏览器默认外边距避免出现多余滚动条 */
+/*
+ * 全局重置：整屏高度，且**整页不滚动**。
+ *
+ * 三栏布局里每个面板各自滚动，页面本身不该出现滚动条——否则会出现
+ * 「滚整页」和「滚面板」两套滚动，用户很容易滚错地方。
+ * 注意每个内部滚动区还必须显式 min-height: 0，否则 grid/flex 子项
+ * 默认 min-height: auto 会被内容撑破，整页又开始滚。
+ */
 html,
 body,
 #app {
   height: 100%;
   margin: 0;
   padding: 0;
+  overflow: hidden;
 }
 
 body {
@@ -80,3 +95,5 @@ textarea,
 select {
   font-family: inherit;
 }
+
+* { box-sizing: border-box; }

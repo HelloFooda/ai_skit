@@ -1,12 +1,11 @@
 <script setup lang="ts">
 /**
  * 对话页右侧「本章资产」抽屉：展示本次生成结果里当前章节涉及的归档资产，
- * 出图 / 选版 / 编辑 / 定稿都在对话页闭环；资产库仍负责小说级整体把控。
+ * 出图 / 选版 / 编辑都在对话页闭环；资产库仍负责小说级整体把控。
  * 资产是小说级合并的（角色/道具/场景无章节维度），所以按本次结果的资产名匹配清单。
  */
 import { computed, ref, watch } from "vue";
 import {
-  approveAssetPrompt,
   getAssetDocument,
   getAssetPrompt,
   listAssetChapters,
@@ -22,7 +21,9 @@ import {
   type PromptStatus,
 } from "./api";
 import { useAssetMedia } from "./useAssetMedia";
+import MediaConfirmDialog from "./MediaConfirmDialog.vue";
 import RefineDrawer from "./RefineDrawer.vue";
+import { showToast } from "./useToast";
 
 const props = defineProps<{
   open: boolean;
@@ -41,7 +42,6 @@ const entries = ref<PromptEntry[]>([]);
 const chapters = ref<ChapterEntry[]>([]);
 const loading = ref(false);
 const error = ref("");
-const notice = ref("");
 
 const current = computed(() => props.result.chapters[props.chapterIndex] ?? null);
 
@@ -64,7 +64,8 @@ const {
   loadImages,
   openMedia,
   confirmMedia,
-  startRefine,
+  refineCurrent,
+  activeReferenceId,
   buildRefineDraft,
   applyRefine,
   closeRefine,
@@ -72,7 +73,8 @@ const {
   showSidecar,
   closeMedia,
 } = useAssetMedia((message) => {
-  notice.value = message;
+  // 出图/选版/写回正文这类即时反馈走全局 toast：内联条一出现就把下面内容顶下去
+  showToast(message);
 });
 
 // 编辑 / 只读抽屉
@@ -87,7 +89,6 @@ const docLoading = ref(false);
 const STATUS_LABELS: Record<PromptStatus, string> = {
   draft: "模板生成",
   edited: "已编辑",
-  approved: "已定稿",
 };
 const CATEGORY_LABELS: Record<string, string> = {
   character: "角色",
@@ -202,7 +203,6 @@ function switchChapter(index: number) {
 function closeEditor() {
   openId.value = "";
   detail.value = null;
-  notice.value = "";
 }
 
 async function openEditor(id: string) {
@@ -210,7 +210,6 @@ async function openEditor(id: string) {
   detail.value = null;
   draft.value = "";
   showCompare.value = false;
-  notice.value = "";
   loading.value = true;
   try {
     detail.value = await getAssetPrompt(id);
@@ -233,25 +232,10 @@ async function refreshAfterEdit() {
 async function save() {
   if (!detail.value || !openId.value) return;
   saving.value = true;
-  notice.value = "";
   try {
     detail.value = await saveAssetPrompt(openId.value, draft.value);
     await refreshAfterEdit();
-    notice.value = "已保存为「已编辑」，重跑生成不会再覆盖这条";
-  } catch (e: unknown) {
-    error.value = e instanceof Error ? e.message : String(e);
-  } finally {
-    saving.value = false;
-  }
-}
-
-async function approve() {
-  if (!openId.value) return;
-  saving.value = true;
-  try {
-    await approveAssetPrompt(openId.value);
-    await refreshAfterEdit();
-    notice.value = "已定稿，后续生成不会改动这条";
+    showToast("已保存为「已编辑」，重跑生成不会再覆盖这条");
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -265,7 +249,7 @@ async function regenerate() {
   try {
     await regenerateAssetPrompt(openId.value);
     await refreshAfterEdit();
-    notice.value = "已采用模板版本，状态回到「模板生成」";
+    showToast("已采用模板版本，状态回到「模板生成」");
   } catch (e: unknown) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -318,7 +302,6 @@ async function openDocFile(path: string, name: string) {
       </p>
       <p v-if="loading" class="muted small">正在读取归档清单…</p>
       <p v-if="error" class="err">{{ error }}</p>
-      <p v-if="notice" class="notice">{{ notice }}</p>
 
       <template v-if="current">
         <h3 class="section-title">可出图资产 <span class="count">{{ assetCount }}</span></h3>
@@ -352,13 +335,34 @@ async function openDocFile(path: string, name: string) {
             </div>
             <div class="asset-actions">
               <button class="ghost small-btn" @click="openEditor(entry.id)">编辑</button>
+              <!--
+                两个出图入口相邻：左「文生图」（只吃正文、不绑参考图），右「图生图」
+                （以缩略图选中的那一版为参考）。左到右是「从零出一张 → 拿这张改」。
+                缩略图只负责选择，不挂按钮——版本条里每格都挂按钮时极易点错一格。
+              -->
               <button
                 class="ghost small-btn"
                 :disabled="mediaBusy"
-                :title="imagesOf(entry.id).length ? '再出一版（旧版保留）' : '生成设定图'"
+                :title="
+                  imagesOf(entry.id).length
+                    ? '只用提示词正文重出一版（旧版保留）'
+                    : '只用提示词正文生成设定图'
+                "
                 @click="openMedia(entry.id)"
               >
-                {{ imagesOf(entry.id).length ? "再出图" : "出图" }}
+                {{ imagesOf(entry.id).length ? "重新文生图" : "文生图" }}
+              </button>
+              <button
+                class="ghost small-btn refine-open"
+                :disabled="mediaBusy || !currentImage(entry.id)"
+                :title="
+                  currentImage(entry.id)
+                    ? `以当前选中的 v${currentImage(entry.id)!.version} 为参考图生图`
+                    : '还没有设定图，先用文生图出一张'
+                "
+                @click="refineCurrent(entry.id)"
+              >
+                图生图
               </button>
             </div>
           </div>
@@ -376,97 +380,6 @@ async function openDocFile(path: string, name: string) {
     </aside>
   </div>
 
-  <!-- 出图确认抽屉：算账不花钱，确认才提交（与资产库共用 useAssetMedia） -->
-  <div v-if="mediaPreview || mediaLoading" class="drawer-mask confirm-mask" @click.self="closeMedia">
-    <aside class="drawer">
-      <div class="drawer-head">
-        <div>
-          <b>{{ mediaPreview?.title || "生成设定图" }}</b>
-          <span class="muted small"> · {{ mediaPreview?.img_id }}</span>
-        </div>
-        <button class="ghost" :disabled="mediaBusy" @click="closeMedia">关闭</button>
-      </div>
-      <p v-if="mediaLoading" class="muted small">正在算账…</p>
-      <p v-if="mediaError" class="err">{{ mediaError }}</p>
-      <p v-if="mediaStep" class="notice">{{ mediaStep }}</p>
-      <template v-if="mediaPreview">
-        <div v-if="mediaPreview.blocking.length" class="block-box">
-          <b>现在不能提交：</b>
-          <ul>
-            <li v-for="(reason, i) in mediaPreview.blocking" :key="i">{{ reason }}</li>
-          </ul>
-        </div>
-        <p v-for="(warn, i) in mediaPreview.warnings" :key="`w${i}`" class="warn-line">
-          ⚠ {{ warn }}
-        </p>
-        <div v-if="mediaPreview.cached" class="cache-box">
-          同参数已有成品（v{{ mediaPreview.cached.version }}），确认后不会重复扣费。
-        </div>
-        <p v-if="mediaPreview.prompt_stale" class="warn-line">
-          ⚠ 提示词在上次出图后改过，当前图不代表最新提示词。
-        </p>
-        <dl class="facts">
-          <dt>厂商 / 模型</dt>
-          <dd>{{ mediaPreview.provider }} · {{ mediaPreview.model || "（默认）" }}</dd>
-          <dt>画幅</dt>
-          <dd>{{ mediaPreview.size }} · {{ mediaPreview.ratio }} · 1 张</dd>
-          <dt>提示词</dt>
-          <dd>{{ mediaPreview.prompt_chars }} 字</dd>
-          <dt>预估成本</dt>
-          <dd>
-            <template v-if="mediaPreview.cost_estimate !== null">{{ mediaPreview.cost_estimate }}</template>
-            <template v-else>未配置（MEDIA_COST_PER_IMAGE）</template>
-          </dd>
-          <dt>今日额度</dt>
-          <dd>
-            <template v-if="mediaPreview.quota.quota">
-              已提交 {{ mediaPreview.quota.submitted }} / {{ mediaPreview.quota.quota }}
-            </template>
-            <template v-else>不限（已提交 {{ mediaPreview.quota.submitted }} 次）</template>
-          </dd>
-          <dt>付费开关</dt>
-          <dd>
-            <span :class="mediaPreview.allow_paid ? 'on' : 'off'">
-              {{ mediaPreview.allow_paid ? "已开启（会真实计费）" : "已关闭（只允许离线 fixture）" }}
-            </span>
-          </dd>
-        </dl>
-        <div class="confirm-box">
-          <p class="muted small">确认码绑定当前指纹；改了提示词或任何参数就会失效。</p>
-          <code class="confirm-code">{{ mediaPreview.confirmation }}</code>
-        </div>
-        <div v-if="mediaPreview.images.length" class="versions">
-          <p class="group-title">已出 {{ mediaPreview.images.length }} 版（点选切换当前版）</p>
-          <div class="version-strip">
-            <div v-for="image in mediaPreview.images" :key="image.id" class="version-cell">
-              <button
-                class="version-item"
-                :class="{ active: image.selected }"
-                :title="`v${image.version} · ${image.provider} · ${image.created_at}`"
-                @click="pickImage(image, novel)"
-              >
-                <img :src="mediaFileUrl(novel, image.path)" :alt="`v${image.version}`" />
-                <span class="version-tag">v{{ image.version }}</span>
-                <span v-if="image.selected" class="picked">✓</span>
-              </button>
-              <button class="refine-btn" @click="startRefine(image)">迭代</button>
-            </div>
-          </div>
-        </div>
-        <div class="drawer-actions">
-          <button
-            :disabled="mediaBusy || !!mediaPreview.blocking.length"
-            @click="confirmMedia(novel)"
-          >
-            {{ mediaBusy ? "生成中…" : mediaPreview.cached ? "确认（复用已有）" : "确认并生成" }}
-          </button>
-          <button class="ghost" :disabled="mediaBusy" @click="openMedia(mediaPreview.prompt_id)">
-            重新预览
-          </button>
-        </div>
-      </template>
-    </aside>
-  </div>
 
   <!-- 大图与 sidecar -->
   <div v-if="lightbox" class="drawer-mask lightbox-mask" @click.self="lightbox = null">
@@ -497,14 +410,18 @@ async function openDocFile(path: string, name: string) {
     </aside>
   </div>
 
-  <!-- 提示词编辑 / 定稿 -->
+  <!-- 提示词编辑 -->
   <div v-if="openId && detail" class="drawer-mask editor-mask" @click.self="closeEditor">
-    <aside class="drawer">
+    <!--
+      `editor-drawer` 是「定高 + textarea 内滚」的挂载点：抽屉满高，textarea 吃掉
+      标题行与操作按钮之外的剩余高度，和资产库条目详情页左栏同一套口径
+      （见文件末尾 .editor-drawer 的说明）。`rows="16"` 保留，只作极矮视口的兜底。
+    -->
+    <aside class="drawer editor-drawer">
       <div class="drawer-head">
         <div><b>{{ detail.asset_name }}</b><span class="muted small"> · {{ detail.img_id }}</span></div>
         <button class="ghost" @click="closeEditor">关闭</button>
       </div>
-      <p v-if="notice" class="notice">{{ notice }}</p>
       <div class="editor-head">
         <span>可复制提示词（Markdown）</span>
         <button
@@ -515,7 +432,13 @@ async function openDocFile(path: string, name: string) {
           {{ showCompare ? "收起对照" : "看模板对照" }}
         </button>
       </div>
-      <textarea v-model="draft" class="editor" rows="16" spellcheck="false"></textarea>
+      <textarea
+        v-model="draft"
+        class="editor"
+        rows="16"
+        spellcheck="false"
+        aria-label="可复制提示词（Markdown）"
+      ></textarea>
       <div v-if="showCompare && detail.generated_body" class="compare">
         <p class="muted small">模板最新版本（因你已编辑而未覆盖主文件）：</p>
         <pre>{{ detail.generated_body }}</pre>
@@ -523,16 +446,25 @@ async function openDocFile(path: string, name: string) {
       </div>
       <div class="drawer-actions">
         <button :disabled="saving || draft === detail.body" @click="save">保存编辑</button>
-        <button :disabled="saving || detail.status !== 'edited'" @click="approve">定稿</button>
       </div>
     </aside>
   </div>
 
-  <!-- 章节文档只读 -->
+  <!--
+    章节文档只读查看。
+
+    **编辑入口不在这里**：章节文档的编辑统一在资产库 → 章节页左区三个页签
+    （分镜 / 角色站位 / 视频提示词），那里有草稿状态与未保存保护。对话页这个抽屉
+    是「生成完顺手看一眼」的位置，再放一个编辑器会变成第二个入口——同一份文档
+    两处可改，用户分不清哪边是当前版本。
+  -->
   <div v-if="openDoc" class="drawer-mask doc-mask" @click.self="openDoc = null">
     <aside class="drawer">
       <div class="drawer-head">
-        <div><b>{{ openDoc.name }}</b><span class="muted small"> · 只读</span></div>
+        <div>
+          <b>{{ openDoc.name }}</b>
+          <span class="muted small"> · 只读 · 编辑请到资产库章节页</span>
+        </div>
         <button class="ghost" @click="openDoc = null">关闭</button>
       </div>
       <p class="muted small path">{{ openDoc.path }}</p>
@@ -554,6 +486,22 @@ async function openDocFile(path: string, name: string) {
     @update:addition="refineAddition = $event"
     @build="buildRefineDraft"
     @apply="applyRefine"
+  />
+
+  <!-- 出图确认弹窗：与资产库同一个组件，算账不花钱、确认才提交 -->
+  <MediaConfirmDialog
+    v-if="mediaPreview || mediaLoading"
+    :novel="novel"
+    :preview="mediaPreview"
+    :loading="mediaLoading"
+    :busy="mediaBusy"
+    :error="mediaError"
+    :step="mediaStep"
+    :current="mediaPreview ? currentImage(mediaPreview.prompt_id) : null"
+    :versions="mediaPreview ? imagesOf(mediaPreview.prompt_id) : []"
+    @confirm="confirmMedia(novel)"
+    @repreview="openMedia(mediaPreview?.prompt_id || '', activeReferenceId)"
+    @close="closeMedia"
   />
 </template>
 
@@ -638,13 +586,6 @@ button.link {
   margin: 12px 0;
 }
 .err { color: var(--danger); font-size: 13px; }
-.notice {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-radius: 8px;
-  padding: 8px 11px;
-  font-size: 12px;
-}
 .section-title { font-size: 14px; margin: 20px 0 8px; }
 .group-title { font-size: 13px; margin: 14px 0 6px; font-weight: 600; }
 .count { font-size: 11px; color: var(--fg-muted); font-weight: 400; }
@@ -698,14 +639,14 @@ button.link {
 .badge { font-size: 11px; border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
 .badge.draft { background: var(--tag-bg); color: var(--fg-secondary); }
 .badge.edited { background: var(--warning-soft); color: var(--warning); }
-.badge.approved { background: var(--success-soft); color: var(--success); }
+.badge.done { background: var(--success-soft); color: var(--success); }
 .path-line { margin: 3px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .asset-actions { display: flex; gap: 6px; flex: none; }
 .small-btn { padding: 5px 9px; font-size: 12px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .small { font-size: 12px; }
 .muted { color: var(--fg-muted); }
-.empty, .block-box, .cache-box, .warn-line, .confirm-box, .compare {
+.empty, .block-box, .cache-box, .warn-line, .compare {
   border-radius: 8px;
   padding: 9px 12px;
   font-size: 12.5px;
@@ -716,19 +657,6 @@ button.link {
 .block-box ul { margin: 6px 0 0; padding-left: 18px; }
 .warn-line { background: var(--warning-soft); color: var(--warning); margin: 8px 0; }
 .cache-box { background: var(--accent-soft); margin: 8px 0; }
-.confirm-box { background: var(--bg-subtle); }
-.confirm-box p { margin: 0 0 7px; }
-.confirm-code {
-  display: block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12.5px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 7px 9px;
-  word-break: break-all;
-  user-select: all;
-}
 .facts { display: grid; grid-template-columns: 92px 1fr; gap: 6px 10px; font-size: 12.5px; margin: 14px 0; }
 .facts dt { color: var(--fg-muted); }
 .facts dd { margin: 0; word-break: break-word; }
@@ -736,7 +664,11 @@ button.link {
 .facts .off { color: var(--success); }
 .version-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
 .version-cell { flex: none; display: flex; flex-direction: column; gap: 4px; align-items: center; }
-.refine-btn { padding: 2px 8px; font-size: 11px; line-height: 1.4; }
+/*
+ * 「图生图」与左边「文生图」并排，两者都是"花钱出图"，但一个从零出、一个拿现成的改。
+ * 用 accent 描边把图生图标出来，不是让它更显眼，而是让两个按钮不像同一个动作的两次点击。
+ */
+.small-btn.refine-open { border-color: var(--accent-border); color: var(--accent); }
 .version-item {
   flex: none;
   width: 82px;
@@ -802,6 +734,71 @@ img.full { width: 100%; border-radius: 10px; background: var(--bg-inset); displa
   resize: vertical;
   background: var(--bg);
   color: var(--fg);
+}
+/*
+ * 提示词编辑抽屉：textarea 撑满抽屉剩余高度，与资产库条目详情页左栏同一套口径
+ * （两处必须一起改，否则同一个控件在对话页和资产库页是两种行为）。
+ *
+ * ## 为什么抽屉要定高
+ *
+ * `.drawer` 基础样式是 `height: 100%` + `overflow-y: auto`，本身已经是确定高度，
+ * 但里面是「按内容排」的块流：`rows="16"` 的 textarea 就是那个小方块，抽屉下方
+ * 留一大片空白（或内容一多整抽屉滚）。改成 flex column 后，头 / 提示条 / 标题行 /
+ * 按钮都 `flex: none` 保持自身高度，textarea `flex: 1 1 auto` 吃掉剩下的全部——
+ * 抽屉多高、正文区就多高，没有第二种滚动条（抽屉自身 `overflow-y: auto` 只在
+ * 视口比最小高度还矮时才生效）。
+ *
+ * `min-height: 0` 在 `.editor` 上是必须的：textarea 作为 flex 项默认
+ * `min-height: auto`，会按 `rows` 撑住 16 行、把抽屉顶出一条滚动条。
+ *
+ * 不覆盖 `.drawer` 的 `overflow-y: auto`：它是极矮视口的天然兜底——头/按钮的
+ * 固定高度 + textarea 的 `min-height: 120px` 一旦超过抽屉高度，抽屉自己滚，
+ * 而不是把内容裁掉。
+ */
+.editor-drawer {
+  display: flex;
+  flex-direction: column;
+}
+.editor-drawer > .drawer-head,
+.editor-drawer > .editor-head,
+.editor-drawer > .drawer-actions { flex: none; }
+/*
+ * 模板对照块插在 textarea 和按钮之间，展开时占一块高度：`flex: 0 1 auto` + 内滚，
+ * 让它自己滚而不是把 textarea 挤成 0。
+ */
+.editor-drawer > .compare {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  max-height: 40%;
+}
+/*
+ * `resize: none`：它现在是 flex 项，手动拖出来的高度会被 flex 重新分配覆盖，
+ * 表现为「把手拖了没反应」——留个拖不动的把手比没有更糟。高度由抽屉高度自动给。
+ * `min-height: 120px` 是极矮视口（比如手机横屏 + 软键盘）的下限，低于这个值
+ * 一行都读不全，那时改由抽屉自身滚动。
+ */
+.editor-drawer > .editor {
+  flex: 1 1 auto;
+  min-height: 120px;
+  resize: none;
+}
+/*
+ * 矮屏回退：视口高度 < 560px（手机横屏、软键盘弹出）时，抽屉本身已不足以
+ * 让「撑满」有意义——固定头 + 按钮约 210px，textarea 只剩一百多像素，撑满反而不如
+ * 固定高度好用。此时退回「按内容排 + 抽屉整体滚」，textarea 可手动拖高。
+ * 断点按**高度**而不是宽度：抽屉宽度本来就随视口缩放，撑满失效的真正原因是高度不够。
+ * 560 这个值 = 抽屉固定部分约 210px + 一个还能读的正文区（约 350px）再往下留的余量。
+ */
+@media (max-height: 560px) {
+  .editor-drawer { display: block; overflow-y: auto; }
+  .editor-drawer > .editor {
+    flex: none;
+    height: 46vh;
+    min-height: 200px;
+    resize: vertical;
+  }
+  .editor-drawer > .compare { max-height: none; overflow: visible; }
 }
 .compare { margin-top: 14px; background: var(--bg-inset); }
 .compare pre {

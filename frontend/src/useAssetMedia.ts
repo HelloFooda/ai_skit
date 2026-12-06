@@ -67,8 +67,16 @@ export function useAssetMedia(notify?: (message: string) => void) {
     }
   }
 
-  /** 打开确认抽屉：先算账（不花钱），把指纹、确认码、阻塞项、额度都摆出来 */
-  async function openMedia(promptId: string) {
+  /**
+   * 打开确认抽屉：先算账（不花钱），把指纹、确认码、阻塞项、额度都摆出来。
+   *
+   * `referenceImageId` 由调用方**显式**给，不从 `activeReferenceId` 读残留：
+   * 刚做过一次图生图后再点「文生图」，残留的参考图会让这次静默变成图生图
+   * （多花一次钱、结果也不是用户要的那张）。所以文生图传空串，图生图传选中那张。
+   * 而「重新预览」要传回 `activeReferenceId`，否则图生图任务会被降级成文生图。
+   */
+  async function openMedia(promptId: string, referenceImageId = "") {
+    activeReferenceId.value = referenceImageId;
     mediaPreview.value = null;
     mediaError.value = "";
     mediaStep.value = "";
@@ -81,6 +89,19 @@ export function useAssetMedia(notify?: (message: string) => void) {
     } finally {
       mediaLoading.value = false;
     }
+  }
+
+  /**
+   * 图生图入口：以该条目**当前选中**的那一版为参考。
+   *
+   * 缩略图只负责选择（点图 = 设为当前版），图生图统一从这个按钮进——而不是每个
+   * 缩略图下面挂一个按钮。这样「选哪张」和「对哪张动手」是两个独立动作，
+   * 用户先选、再点，不会在版本条里点错一格。
+   */
+  function refineCurrent(promptId: string) {
+    const image = currentImage(promptId);
+    if (!image) return;
+    startRefine(image);
   }
 
   /** 确认后提交：SSE 逐张回推，落盘一张显示一张 */
@@ -129,7 +150,10 @@ export function useAssetMedia(notify?: (message: string) => void) {
     }
   }
 
-  /** 打开迭代：以某一张已出图为参考，填追加描述重新出图 */
+  /**
+   * 打开图生图：以某一张已出图为参考，填追加描述重新出图。
+   * 由 `refineCurrent(promptId)` 取「当前选中那版」后调用——UI 上不再每格缩略图挂按钮。
+   */
   function startRefine(image: MediaImageRecord) {
     refineSource.value = image;
     refineAddition.value = "";
@@ -167,7 +191,7 @@ export function useAssetMedia(notify?: (message: string) => void) {
     if (!draft || !source || refineApplying.value) return;
     refineApplying.value = true;
     mediaError.value = "";
-    mediaStep.value = "写回正文并重新算账…";
+    mediaStep.value = "写回正文…";
     try {
       await saveAssetPrompt(draft.prompt_id, draft.after_markdown);
       activeReferenceId.value = source.id;
@@ -218,7 +242,9 @@ export function useAssetMedia(notify?: (message: string) => void) {
         lightbox.value = mark(lightbox.value);
       }
       await loadImages(novel);
-      notify?.(`已选用 v${image.version}`);
+      // 选版不弹提示条：结果已由缩略图的 active 描边 + ✓ 角标即时表达，再弹一条
+      // 横幅属于重复反馈；而且这条横幅会盖在页面顶部，把「保存编辑 / 定稿」这类
+      // 真正需要注意的状态提示挤走。别为了「和出图对称」把它加回来。
     } catch (e: unknown) {
       mediaError.value = e instanceof Error ? e.message : String(e);
     }
@@ -261,6 +287,7 @@ export function useAssetMedia(notify?: (message: string) => void) {
     currentImage,
     loadImages,
     openMedia,
+    refineCurrent,
     confirmMedia,
     startRefine,
     buildRefineDraft,
