@@ -135,13 +135,22 @@ MEDIA_COST_PER_SECOND=0
 | POST | `/api/pipeline/generate-novel/stream` | 同上，但用 SSE 逐阶段回报进度（前端默认走这条） |
 | POST | `/api/pipeline/generate` | 单章兼容路径，出五类 |
 | POST | `/api/pipeline/extract-assets` | 兼容别名（已标记 deprecated） |
-| GET | `/api/assets/novels` | 资产库：列出已归档小说（目录名 + 三态计数 + 章节数） |
+| GET | `/api/sessions?deleted=0` | 会话列表（只读索引，不读会话正文）；`deleted=1` 返回回收站 |
+| POST | `/api/sessions` | 新建会话 `{"title": "..."}`（前端懒创建：第一条消息发出才真正建） |
+| GET | `/api/sessions/{id}` | 会话详情：`message_count` + `messages[]` 全文 |
+| PATCH | `/api/sessions/{id}` | 改名 `{"title": "..."}` |
+| POST | `/api/sessions/{id}/messages` | 追加一条消息（AIGC 路径用：前端把生成结果摘要写进会话） |
+| DELETE | `/api/sessions/{id}` | 软删除：移入 `_sessions/_trash/`，可恢复 |
+| POST | `/api/sessions/{id}/restore` | 从回收站恢复 |
+| DELETE | `/api/sessions/{id}/purge` | **彻底删除，不可恢复** |
+| POST | `/api/sessions/{id}/chat` | 自由对话（SSE）：`delta` / `tool` / `done` / `error`；结束时落库 user + assistant |
+| GET | `/api/assets/novels` | 资产库：列出已归档小说（目录名 + 两态计数 + 章节数） |
 | GET | `/api/assets/novels/{novel}/prompts` | 某小说的提示词条目清单（不含正文） |
 | GET | `/api/assets/novels/{novel}/chapters` | 某小说的章节目录与其下文档（`角色站位.md` / `分镜.md`，只列文件名） |
-| GET | `/api/assets/novels/{novel}/document?path=` | 读任意归档 Markdown（章节文档只读；`path` 必须落在小说目录内且为 `.md`） |
+| GET | `/api/assets/novels/{novel}/document?path=` | 读任意归档 Markdown（`path` 必须落在小说目录内且为 `.md`） |
+| PUT | `/api/assets/novels/{novel}/document?path=` | **人工保存章节文档**：`{"body": "..."}`，只收 `章节/<章节>/分镜.md` 与 `角色站位.md`，原子写主文件（与归档的 `.generated.md` 保护是两件事） |
 | GET | `/api/assets/prompts/{id}` | 单条提示词全文 + 模板对照副本 |
 | PUT | `/api/assets/prompts/{id}` | 保存编辑：`{"body": "..."}`，结构校验 + 原子写，置 edited |
-| POST | `/api/assets/prompts/{id}/approve` | 定稿：edited → approved |
 | POST | `/api/assets/prompts/{id}/regenerate` | 采用 `.generated.md` 模板版本，回到 draft |
 | DELETE | `/api/assets/prompts/{id}` | 删条目：整个条目目录（资产事实+提示词+已出图）移入 `_trash/`，同步摘清单 `entries[]`/`images[]` |
 | DELETE | `/api/assets/novels/{novel}` | 删整本小说：目录整体移入 `_trash/`，连带图片/视频/任务记录/清单；全局额度账本不动 |
@@ -234,19 +243,20 @@ MEDIA_COST_PER_SECOND=0
 | `characters` / `props` / `scenes` | 跨章去重后的资产条目数 |
 | `image_prompt_entries` | 由资产事实模板拼出的 `IMG-...` 条目数（零 LLM 调用） |
 | `image_prompts_written` | 本次写到资产目录主文件的提示词文档数；资产事实为空而跳过的条目计入 `errors` |
-| `prompts_skipped` | 因 edited/approved 被跳过覆盖、改写对照副本的提示词数 |
-| `prompt_draft` / `prompt_edited` / `prompt_approved` | 归档后各状态提示词总数 |
+| `prompts_skipped` | 因 edited 被跳过覆盖、改写对照副本的提示词数 |
+| `prompt_draft` / `prompt_edited` | 归档后各状态提示词总数 |
 | `chapters` | 落了站位或分镜的章数 |
+| `chapter_docs_kept` | 因已存在且内容不同而未覆盖的章节文档数（新内容另写 `.generated.md`） |
 | `errors` | 局部失败说明；非空表示部分落盘 |
 
-目录结构：`assets/<小说名>/{角色/<角色名>/, 场景/<场景名>/, 道具/<道具名>/, 章节/<章节名>/}`——四个固定中文分类目录，其下才是条目名目录，再往下才是文档。角色 / 场景 / 道具按 `name` 跨章合并、同名只落一份并列出出现章节；道具**一律**落 `道具/<道具名>/`，`owner` 只写进正文「归属角色」、不决定落盘位置（角色目录里只有角色自己的两份文档）；每章只落 `角色站位.md` 与 `分镜.md`（原文不落盘，台词逐字取自原文）。文件名经净化、撞名加序号，重跑幂等覆盖（临时文件 + `os.replace`）。归档失败只在 `archive.errors` 回告并记 WARNING，生成结果照常返回 200——归档是副作用，不是生成的前置闸门。
+目录结构：`assets/<小说名>/{角色/<角色名>/, 场景/<场景名>/, 道具/<道具名>/, 章节/<章节名>/}`——四个固定中文分类目录，其下才是条目名目录，再往下才是文档。角色 / 场景 / 道具按 `name` 跨章合并、同名只落一份并列出出现章节；道具**一律**落 `道具/<道具名>/`，`owner` 只写进正文「归属角色」、不决定落盘位置（角色目录里只有角色自己的两份文档）；每章只落 `角色站位.md` 与 `分镜.md`（原文不落盘，台词逐字取自原文）。文件名经净化、撞名加序号；资产文档重跑幂等覆盖（临时文件 + `os.replace`），章节的 `角色站位.md` / `分镜.md` 例外——已存在且内容不同时不覆盖，改写 `.generated.md`（见下「章节文档同样受覆盖保护」）。归档失败只在 `archive.errors` 回告并记 WARNING，生成结果照常返回 200——归档是副作用，不是生成的前置闸门。
 
 **S3 图片提示词（零 LLM 拼装）**：`app/generation/image_prompts.py` 是纯函数层——取资产 `prompt`（S2 已把 appearance/stable_features/state 整合成外观事实），按技能包 `sheet-prompt-guide.md` 的六段顺序拼固定版式外壳，产出 `IMG-CHAR-...` / `IMG-SCENE-...` / `IMG-PROP-...` 条目，编号全局连续。与资产文档同目录落 `<名称>-图片提示词.md`，格式含 `- 用途：`、`- 参考：无外部参考` 与 `### 可复制提示词` 引用块。事实逐字取自资产描述，为空时按结构化字段回退、仍为空则跳过并回告 warning；边界：单状态、无外部参考、道具默认无可读字、连戏锁需人工复核，不生成图片、不绑定 `REF-...`。**`llm_calls` 不增加**——这一步不产生任何模型调用。
 
-**资产库：清单与三态**（`app/generation/asset_store.py` + `app/api/assets.py`）：每本小说目录下有 `_manifest.json`，存每条提示词的 `id / img_id / category / asset_name / path / status / body_hash / updated_at`——**正文只在 md 文件里，清单只做索引**，手工改文件仍生效。
+**资产库：清单与两态**（`app/generation/asset_store.py` + `app/api/assets.py`）：每本小说目录下有 `_manifest.json`，存每条提示词的 `id / img_id / category / asset_name / path / status / body_hash / updated_at`——**正文只在 md 文件里，清单只做索引**，手工改文件仍生效。
 
 - **稳定 id**：`img-<category>-<sha1(category:asset_name) 前 8 位>`；`IMG-CHAR-001` 等只作展示标签，资产顺序变化不会让编辑挂错条目。
-- **三态**：`draft → edited → approved`。归档时无条目建 draft、draft 覆盖并刷新 hash、edited/approved 跳过主文件且模板 hash 变化时写 `<名称>-图片提示词.generated.md` 对照副本。`PUT` 保存置 edited，`POST .../approve` 只允许 edited → approved，`POST .../regenerate` 用对照副本覆盖主文件并回 draft。
+- **两态**：`draft → edited`（`approved` 已取消，见 AGENTS.md）。归档时无条目建 draft、draft 覆盖并刷新 hash、edited 跳过主文件且模板 hash 变化时写 `<名称>-图片提示词.generated.md` 对照副本。`PUT` 保存置 edited，`POST .../regenerate` 用对照副本覆盖主文件并回 draft。
 - **路径安全**：novel 名与 id 经净化 + `resolve()` 越界校验，id 必须命中清单条目，拒绝读 `<asset_root>` 外或清单未登记的文件；非法请求走全局 ValueError → 400 映射。
 - **边界**：编辑只动正文，不改 id / category / asset_name；不回填资产 `prompt`（资产是事实源，提示词是派生物）；不做编辑历史与多人锁。前端「资产库」Tab 调这些接口实现查看 / 筛选 / 编辑 / 定稿 / 采用模板版本。
 
@@ -264,7 +274,28 @@ MEDIA_COST_PER_SECOND=0
 - **两个方向相反的动作分两个函数**：`restore_trash` 与 `purge_trash` 不靠布尔开关切换——读代码的人很容易看错默认值，调用点必须显式选一个。
 - **`delete_novel("_trash")` 直接拒绝**，防回收站自我吞噬。
 
-**章节不进清单**：章节没有 `IMG-...` 编号、没有三态，所以不写进 `_manifest.json`。`asset_store.list_chapters` 直接读 `章节/<章节标题>/` 目录，返回标题目录名 + 其下 `.md` 文档（名称 / 相对路径 / 字节数 / mtime）；`read_document` 读任意归档 Markdown 供只读查看，`path` 同样经 `resolve()` 校验必须落在小说目录内且只接受 `.md`。前端把章节与提示词拼成同一棵树展示，章节行标「只读」、不提供编辑与定稿。小说列表的 `chapters` 计数也按磁盘统计。
+**章节不进清单**：章节没有 `IMG-...` 编号、没有 `draft/edited` 两态，所以不写进 `_manifest.json`。`asset_store.list_chapters` 直接读 `章节/<章节标题>/` 目录，返回标题目录名 + 其下 `.md` 文档（名称 / 相对路径 / 字节数 / mtime）；`read_document` 读任意归档 Markdown，`path` 经 `resolve()` 校验必须落在小说目录内且只接受 `.md`。前端把章节与提示词拼成同一棵树展示。小说列表的 `chapters` 计数也按磁盘统计。
+
+**章节文档可人工编辑（`asset_store.save_document`，`PUT /novels/{novel}/document`）**：`分镜.md` / `角色站位.md` 在前端可编辑，保存**直接原子写主文件**。
+
+- **与归档保护是两件事，绝不能混**：`archive.write_chapter_doc` 的「已有内容绝不静默覆盖」保护的是**重跑生成**——文件存在且内容不同时主文件不动、另写 `.generated.md`。而人工保存是**用户按下保存**，语义就是要改主文件。若复用归档写入函数，保存会"看起来成功、实际只写进了 `.generated.md`"——最糟的一种失败。所以 `save_document` 独立实现，不掺 `.generated.md` 逻辑，只做：路径安全校验 → 原子写（`_atomic_write`，临时文件 + `os.replace`）。
+- **白名单只收两份**（`EDITABLE_CHAPTER_DOCS`）：`视频提示词.md` **不在**其中——它有结构校验（`video_prompts.validate_video_body`）与清单状态（`status` / `body_hash` / `items[]`），必须走 `PUT /api/assets/video-prompts/{id}`。从文档接口写它会让清单停在旧值、「已编辑不覆盖主文件」的保护当场失效，所以这里显式拒绝并在错误里指向专用接口。
+- **路径校验**：`章节/<章节标题>/<文档>` 三段式、必须在小说目录内、只接受 `.md`；**相对路径由 `resolve()` 结果反推**而不是原样回传用户传来的串——`章节/第一章/../第一章/分镜.md` 能过越界校验，但回告里留着它会让前端把草稿挂到另一个 key 上。
+- **不新建文件**：目标不存在就 400。凭空造一份 `分镜.md` 会让归档层把它当成「已有内容」永久保护起来，之后重跑生成再也写不进去。
+- **失败语义**：路径越界 / 非 `.md` / 非章节文档 / 视频提示词 / 文件不存在 → `AssetNotFound`（400）；正文为空或超长（`MAX_DOCUMENT_CHARS = 200_000`）→ `InvalidPrompt`（400）。章节不进清单，所以保存后**没有 status / hash 要同步**（章节完成度由成片事实推导，与正文无关）。
+- **两条规则叠加后的语义**：人工保存后重跑生成，归档层仍按老规则保护主文件、另写 `.generated.md`——人工编辑是「当前事实」，模板产物是「参考版本」。`ChapterDocumentSaveTests.test_rerun_archive_after_manual_save_keeps_main_file` 锁住这条。
+
+**章节完成度由事实推导（`_chapter_video_progress`）**：章节自己不存状态，`video_total` / `video_done` / `videos_complete` 由 `manifest.video_prompts[].items` 与 `manifest.videos[]` 交叉比对得出。分母是**投产条目**——`GROUP-...` 全部算，`MOTION-...` 只算未被组吸收的（`item.group_id` 为空）；碎片镜不能独立投产（`video_service.preview` 会拒绝并指出所属组），算进分母会让整章永远显示未完成。判「被组吸收」**只看 `group_id` 是否为空**，不能拿 `item.id` 去和组 id 集合比：`group_id` 存的是 `GROUP-EP001-01`，`item.id` 是 `MOTION-EP001-008`，永不相等，那样等于把碎片镜全算成目标（实测 19 条全算，真实 12 条）。分子同样按 `chapter` 收窄成片——`MOTION-EP001-001` 是章内编号，第2章的成片不能给第1章充数（B-16）。
+
+**章节文档同样受覆盖保护（`archive.write_chapter_doc`）**：不进清单 ≠ 可以随便覆盖。`角色站位.md` 与 `分镜.md` 是创作文档，用户在 S4/S5 之后常手改运镜、站位、台词断句，而归档层的旧实现是 `_atomic_write` 直接盖——重跑一次生成就把手改内容静默抹掉（实测事故：一次测试生成覆盖了真实小说的分镜与站位）。现在按三条规则落盘：
+
+| 目标文件状态 | 行为 |
+| --- | --- |
+| 不存在 | 正常写入 |
+| 存在且内容相同（按 `rstrip()` 比较） | 不写、不计数（幂等重跑） |
+| 存在且内容不同 | **主文件不动**，新内容写 `<名称>.generated.md` 对照副本，`report.chapter_docs_kept += 1`，记 `event="chapter_doc_kept"` |
+
+比较用 `text.rstrip()` 而不是逐字节：尾部换行差异不该被当成「用户改过」，否则每次重跑都会生成一份无意义的 `.generated.md`。这与提示词三态的 `.generated.md` 是同一套思路——**已有的手写内容优先级高于模板产物**，但章节因为不参与三态状态机，保护粒度是「有就保、变了另存」而不是 draft 可覆盖。
 
 **成本口径**：`llm_calls` 是生成调用（资产段 / 分镜段），`agent_calls` 是 agent 编排自己的调用（选工具 / 收尾）。真实调用下 auto 一章约 2 次生成 + 3 次编排；两者相加才是总调用数，只看 `llm_calls` 会低估。
 
@@ -571,6 +602,81 @@ short-drama-storyboard: [storyboard, blocking]        # 第二段：站位 + 分
 
 装载由代码决定，不是模型自己挑：本阶段没有工具调用，模型读不了文件。把 `catalog()` 当成工具菜单给模型，就能变成「模型自己决定加载哪个技能」——骨架不用改，只多一个 `load_skill` 工具。
 
+## 章节标题规范化（`app/generation/chapter_titles.py`）
+
+结构化输入下标题只是一个**名字**（「雨夜来客」），序号由位置决定。但下游两处依赖标题里的章节标记：`archive._chapter_dir_name` 取主名做目录名，`asset_store._chapter_sort_key` 排序。所以服务端统一补序号。
+
+- **产出中文数字**（`cn_number`）：与磁盘既有 `第一章/` 一致。产阿拉伯数字的话，同一本书重跑会多出 `第2章/` 而旧的 `第二章/` 不自动清理（归档层明确「不做静默清理」），资产库里同一章显示两次。
+- **已含标记的原样保留**：`_HEADING_MAIN` 命中（`第X章/回/节/部/篇/集` 或 `序章/序幕/楔子/引子/终章/尾声/后记/番外`）就不再补，避免「第二章：第二章：…」。
+- **排序三档**：`(0,0,name)` 前置节 → `(1,n,name)` 正文章节（中文/阿拉伯都能解析）→ `(1,9999,name)` 无标记的纯名字 → `(2,0,name)` 收尾节。
+- **只动元数据**：本模块只处理标题字符串，绝不接触正文。正文逐字保真由 `generation/graph.py` 到 `run_chapter_agent` 那条链路负责。
+
+修复前的真实 bug：旧 `_chapter_sort_key` 只认阿拉伯数字（`re.search(r"\d+")`），而磁盘上是中文数字，结果 `序章`/`楔子` 落到最后一档、排在 `第10章` 之后，第二章排到第三章后面。
+
+## 会话持久化与自由对话（`app/sessions/`）
+
+会话是**跨小说**的对话记录，所以落资产根下的 `_sessions/`，不在 `<小说名>/` 里。
+三层拆分，与 `app/media/` 同一套「store / service / api」口径：
+
+| 层 | 文件 | 负责 |
+| --- | --- | --- |
+| 存储 | `app/sessions/store.py` | 目录解析、原子写、索引读写、会话文件读写、`rebuild_index` |
+| 业务 | `app/sessions/service.py` | 标题推导、消息追加、列表、软删/恢复/彻底删、改名 |
+| 对话 | `app/sessions/chat.py` | 四个只读工具、上下文组装、SSE 流 |
+| 接口 | `app/api/sessions.py` | 8 个 CRUD 路由 + `POST /{id}/chat`（SSE） |
+
+### 落盘与索引
+
+```
+assets/_sessions/
+├── _index.json          # 列表索引：只存 id/title/时间/novel/chapters/messages 计数
+├── <id>.json            # 单个会话：{id, title, created_at, updated_at, novel, messages[]}
+└── _trash/              # 软删除
+```
+
+- **列表只读索引**，不逐条打开会话文件——列表页要快，正文在点开时按 id 拉。
+- **写会话文件在前、更新索引在后**：反过来的话，索引说存在、文件却写失败，列表会出现点不开的幽灵会话。
+- **原子写**用 `mkstemp` + `os.fdopen` + `os.replace`，与 `asset_store._atomic_write` 同语义但不跨模块借私有名。
+- **`rebuild_index()`** 从磁盘会话文件重建索引，用于索引损坏或手工删文件后的自愈。
+
+### 数据口径
+
+- **`messages` 是数组还是条数，看类型**：`SessionSummary.messages` 是 `int`（列表行），`SessionDetail.message_count` 是 `int`、`messages` 是数组（详情）。两者刻意不共用类型，避免「列表渲染成详情」这类误用。
+- **`chapters` 是累计归档章数**，由 `result` 消息的 `meta.chapters` 累加，**不是生成次数**——一次生成三章算三章。
+- **会话只存指针**：`result` 消息存小说名 + 章数 + 五类计数，不含产物正文。正文的事实源始终在 `assets/<小说名>/`，回看时去资产库读。代价是刷新后不能在对话里原地重看表格，但换来的是「会话记录不会与磁盘真相冲突」。
+- **AIGC 用户消息存摘要行**（`《书名》 2 章`），不存章节原文。原文没有任何地方持久化，约 60KB/20 章的体积被省掉了；代价是刷新后不能一键重跑同一批章节。
+
+### 标题推导
+
+`service.derive_title()` 取首条用户消息首行、截 40 字。**只对默认标题「新会话」生效**——用户显式命名的标题不覆盖（前端懒创建时用默认标题建会话，首条提问才推导）。
+
+### 自由对话（`chat.py`）
+
+复用 `chains.build_chain()`：聊天与文生文的区别只是**不解析 JSON**，不是换一条链。工具全部只读，复用 `asset_store` 的既有只读函数，路径安全（`resolve()` 越界校验）直接继承：
+
+| 工具 | 作用 |
+| --- | --- |
+| `chat_list_novels` | 列已归档小说（名字 / 标题 / 章数 / 条目数） |
+| `chat_list_chapters` | 列某书的章节与每章文档名 |
+| `chat_read_document` | 读一份 Markdown（超 8000 字截断） |
+| `chat_list_prompts` | 列提示词条目与是否已出图 |
+
+三条实现约束：
+
+1. **工具必须只读**。工具一旦能写，模型就可能在一句「帮我改一下第二章」里真的改了分镜——创作文档的改动必须由人按下保存。测试断言工具名里不含 `save`/`delete`/`generate`/`purge`/`write`。
+2. **工具异常要交给模型消化**，否则 `AssetNotFound`（`ValueError` 子类）会被 `api/errors.py` 全局映射成 **400**，让整条 SSE 流死掉。`create_agent` **没有** `handle_tool_errors` 形参（实测签名里没有），正确机制是 `ToolErrorMiddleware(on_error=...)`：回调返回字符串即转成 `ToolMessage(status="error")`，返回 `None` 则继续冒泡。只转 `AssetNotFound` / `OSError`（用户能自己纠正的），其余异常仍冒泡——内部堆栈不该序列化给模型。
+3. **只收 `AIMessage` 的文本**。`stream_mode="messages"` 会从**所有**节点产出 chunk，包括工具节点；不过滤的话 `ToolMessage` 的 content（一段 JSON）会被当回复正文推给前端并写进落库消息（**实测踩到**，已加回归测试锁定）。
+
+轮次上限用 `ModelCallLimitMiddleware(run_limit=8)`：`agent.py` 里没有任何轮次计数可复用（`asset_first_gate` 只管「资产未就绪时拒绝分镜」）。
+
+上下文组装（`build_context`）只回放 `kind == "text"` 且 content 非空的消息：`steps` 是进度条、`result` 的 content 是空（正文是指针），回放它们会让模型看到空 AI 消息（部分 provider 直接拒绝）。截断两道：最近 20 条 + 30000 字符预算。
+
+### SSE 协议
+
+事件：`delta`（增量文本）、`tool`（工具调用摘要，不含工具返回正文）、`done`（完整回复 + meta）、`error`。**异常不冒泡**，SSE 连接必须能正常收尾。
+
+落库在流末尾：模型输出完整后一次性写 user + assistant 两条，避免半截回复进历史；失败时也记一条 `kind="error"` 的 assistant 消息，用户回看能看到当时出过错。落库失败只记日志，不让已发出的流变成 500。
+
 ## 日志与提示词效率分析
 
 `app/observability/logging.py` 用 loguru 做分级日志，两个钩子覆盖全程：
@@ -606,6 +712,7 @@ backend/
 │   │   ├── assets.py        # 资产库读写：列小说/提示词/读单条/保存/定稿/重渲染
 │   │   ├── media.py         # 出图：preview / generate / collect / images 版本与 sidecar
 │   │   ├── media_video.py   # 视频投产：preview / generate / retry / collect / jobs / audit / 片库与文件
+│   │   ├── sessions.py      # 会话 CRUD + 自由对话 SSE
 │   │   └── errors.py        # 异常 → 状态码的唯一映射（400 / 500）
 │   ├── core/                # 核心层：配置与数据契约
 │   │   ├── config.py        # 配置（provider / base_url / api_key / model / 调用参数 / 日志 / skills_*）
@@ -621,7 +728,12 @@ backend/
 │   │   ├── archive.py       # 资产归档：final → assets/<小说名>/ 目录树（Markdown、跨章去重、原子写、尊重三态）
 │   │   ├── image_prompts.py # S3 图片提示词：资产事实 + 固定版式模板 → IMG-...（纯函数、零 LLM）
 │   │   ├── video_prompts.py # S6 视频提示词：分镜 → MOTION/GROUP 编译 + 机检 + 落盘（纯函数 + 1 次 LLM 补动作）
+│   │   ├── chapter_titles.py # 章节标题规范化：中文数字 / 自动补序号 / 序章最前终章最后
 │   │   └── asset_store.py   # 资产库清单：_manifest.json 读写、稳定 id、三态迁移、路径安全
+│   ├── sessions/            # 会话层：跨小说，落 assets/_sessions/
+│   │   ├── store.py         # 目录解析 / 原子写 / 索引与会话文件读写 / rebuild_index
+│   │   ├── service.py       # 标题推导 / 消息追加 / 列表 / 软删·恢复·彻底删 / 改名
+│   │   └── chat.py          # 自由对话：四个只读工具 + 上下文组装 + SSE 流
 │   ├── media/               # 出图层：端口 + provider + 任务层（图片 S7 设定图 / 视频 S7 投产）
 │   │   ├── contract.py      # MediaProvider 与 AsyncMediaProvider 端口、请求/能力/结果契约、错误分类与脱敏
 │   │   ├── settings.py      # MEDIA_* 配置（独立前缀，不认识具体厂商）

@@ -103,7 +103,7 @@
 | collect | 只取既有远端结果，**绝不重复计费提交**（`collect_provider_job_id`） |
 | 视频指纹 | `sha256(prompt_hash + provider + model + duration + ratio + refs)`，改一字即失效 |
 | 视频额度 | 按秒计费，`MEDIA_VIDEO_DAILY_QUOTA` 独立于图片额度，跨小说一份（`assets/_media_ledger.json`） |
-| 三态 | 提示词条目状态：`draft`（模板生成）→ `edited`（人工保存）→ `approved`（定稿） |
+| 两态 | 提示词条目状态：`draft`（模板生成）→ `edited`（人工保存）。**定稿已取消**：它唯一独立的作用（归档不覆盖）由 `edited` 承担，完成度改由事实推导（条目看已出图、章节看全出片） |
 | 稳定 id | `img-<category>-<sha1(category:asset_name)[:8]>`，资产顺序变化不漂移；`img_id`（IMG-CHAR-001）只做展示 |
 | 指纹 | `sha256(prompt_hash + provider + model + size + ratio + seed + refs)`；改一个字即失效 |
 | 确认码 | `CONFIRM <job_id> <fingerprint[:12]>`，绑定当前指纹，用户显式回传才放行 |
@@ -127,15 +127,34 @@
 | **M3** | 资产归档与资产库 | S3 落盘 / S7 索引 | ✅ | `assets/<小说名>/` 目录树、`_manifest.json` 三态 |
 | **M4** | 设定图出图（文生图） | S7 | ✅ | `<条目>-vN.png` + sidecar |
 | **M5** | 图生图迭代（refine） | S3→S7 支线 | ✅ | 补丁 diff + 新版图 |
-| **M6** | 前端交互层 | 贯穿 | ✅ | 对话式生成页、资产库页、出图抽屉 |
+| **M6** | 前端交互层 | 贯穿 | ✅ | 对话式生成页（含提问节点条）、资产库页、出图抽屉 |
 | **M7** | 平台能力 | 贯穿 | ✅（有偏差） | 配置、可观测、技能装载、错误映射 |
 | **M8** | 视频提示词生成 | S6 | ✅ | `视频提示词.md`（`MOTION-...` / `GROUP-...`） |
 | **M9** | 视频投产 | S7 | ✅ | `章节/<章节>/视频/<条目>-vN.mp4` + sidecar + 视频任务记录（落点见 B-14） |
 | **M10** | 视频前端交互 | 贯穿 | ✅ | 视频预览、异步任务管理、MOTION/GROUP 编辑 |
+| **M11** | 前端布局重设计 | 贯穿 | 🟡 样式图已确认 | 三栏铺满布局（图标条 / 二级栏 / 主区）、章节并入资产库、会话列表（后端待补） |
 
 ### 4.2 视频阶段生成方式范围
 
 本期同时支持**图生视频**（首帧绑定已出设定图/分镜首帧）与**文生视频**（无首帧）。
+
+### 4.2a 前端布局口径（M11 重设计）
+
+**三栏铺满，详情在主区**——替代原来的「居中容器 + 侧滑抽屉 + 居中弹框」叠层结构。
+
+| 区域 | 宽度 | 内容 |
+| --- | --- | --- |
+| 图标导航条 | 56px | 对话 / 资产库 / 回收站 / 主题切换（竖排图标 + hover tooltip，回收站带数量角标） |
+| 二级面板 | 300px | 随导航切换：资产库时是「小说选择器 + 资产树」，对话时是「会话列表」 |
+| 主内容区 | `minmax(0, 1fr)` | 详情原地展示，不再弹层 |
+
+- **零留白**：`grid-template-columns: 56px 300px minmax(0, 1fr)`，全程无 `max-width`。实测 1440 / 1100 / 900 三档宽度下主区右边缘与视口右边距均为 0，无横向滚动条。
+- **不出现页面级滚动**：`html, body { height: 100%; overflow: hidden }`，滚动只发生在内部面板；每个滚动区显式 `min-height: 0`（grid/flex 子项默认 `min-height: auto` 会被内容撑破，这是「内部滚动失效、整页滚动」的常见根因）。
+- **响应式断点 1100px**：低于此宽度二级栏收成浮层（点导航图标展开 + 遮罩），主区占满。断点依据：300px 侧栏 + 主区最小可用宽度约 760px。
+- **章节并入资产库**：章节不再有独立顶层入口，点资产树的章节项直接在主区展示「分镜 | 角色站位」左右对照，左侧导航仍停在「资产库」。
+- **高危操作低存在感**：删除按钮平时 `opacity: 0`，行 hover 才浮现；键盘 `:focus-visible` 可见；触屏 `@media (hover: none)` 常显。彻底删除用红字不实心，hover 才转红底。
+- **遮罩层不得参与布局**：`.side-mask` 必须是 `position: fixed` + 默认 `display: none`。它若作为 grid 子元素存在，会吃掉 `1fr` 列把主区挤到未定义的第四列、宽度塌成 0（实测踩到）。
+- 样式图：`docs/mockups/redesign-v1.html`（自包含，双击可开，左上角图标切视图）。
 
 ### 4.3 明确不包含（本期不做 / 未接入）
 
@@ -229,7 +248,7 @@
 - 作为出图操作者，我想出图前看到成本和额度、确认后才扣费，以便不误花钱。
 - 作为出图操作者，我想对不满意的图加一句修改描述重出且保留旧图，以便对比和回退。
 
-**场景地图**：进入（贴正文 / 选高级设置）→ 生成（逐章进度，可中途取消）→ 查看（五类产出按章切换）→ 归档（自动落盘）→ 出图（资产库选条目 → preview → confirm → generate → select）→ 迭代（refine → 写回 → 重出）→ 视频提示词（分镜定稿 → S6 → MOTION/GROUP）→ 视频投产（preview → confirm → run → 异步轮询 → collect）→ 视频预览与版本切换 → 离开。
+**场景地图**：进入（贴正文 / 选高级设置）→ 生成（逐章进度，可中途取消）→ 查看（五类产出按章切换）→ 归档（自动落盘）→ 出图（资产库选条目 → preview → confirm → generate → select）→ 图生图（选版 → refine → 写回 → 重出）→ 视频提示词（分镜定稿 → S6 → MOTION/GROUP）→ 视频投产（preview → confirm → run → 异步轮询 → collect）→ 视频预览与版本切换 → 离开。
 
 **视频阶段补充场景**：生成视频提示词、预览投产计费、投产视频、失败分片单独重跑、视频预览与版本切换、MOTION/GROUP 三态编辑。
 
@@ -288,23 +307,24 @@
 ### M3 资产归档与资产库（S3 落盘 / S7 索引）✅
 
 **FR-08 自动归档** ✅
-- 描述：`/generate-novel` 成功后落 `assets/<小说名>/` 四目录树（角色/场景/道具/章节）；跨章按 `name` 合并；道具一律进 `道具/`（`owner` 只写正文）；原子写幂等覆盖。
+- 描述：`/generate-novel` 成功后落 `assets/<小说名>/` 四目录树（角色/场景/道具/章节）；跨章按 `name` 合并；道具一律进 `道具/`（`owner` 只写正文）；资产文档原子写、重跑幂等覆盖。
 - 规则：文件名净化（去分隔符/控制字符、`..` 占位、撞名加 `-2/-3`、撞保留目录名加序号）；禁止越出 `<小说名>/`；章节目录只落 `角色站位.md` + `分镜.md`，不落原文；归档失败只写 error 日志、不改响应、不抛 500。
-- 验收：Given 两章出现同名角色，When 归档，Then 只建一个条目目录且「出现章节」列两条；Given 磁盘只读，Then 响应仍 200 且 `archive.errors` 非空。
-- 落点：`generation/archive.py:68-433`。测试：`test_archive.py`（15 例）。
+- **章节文档不被静默覆盖**：`角色站位.md` / `分镜.md` 是创作文档（用户在 S4/S5 后常手改运镜、站位、台词断句），旧实现直接 `_atomic_write` 导致重跑一次生成就抹掉手改内容（2026-12-03 实测事故）。现按三条落盘：不存在则写；存在且内容相同（`rstrip()` 比较，尾部换行不算改动）则不写不计数；**存在且内容不同则主文件不动**，新内容写 `<名称>.generated.md` 对照副本，`chapter_docs_kept` 计数并记 `event="chapter_doc_kept"`。章节不参与三态状态机，所以保护粒度是「有就保、变了另存」，而非 draft 可覆盖。
+- 验收：Given 两章出现同名角色，When 归档，Then 只建一个条目目录且「出现章节」列两条；Given 磁盘只读，Then 响应仍 200 且 `archive.errors` 非空；Given 已手改过 `分镜.md`，When 重跑同章生成，Then 主文件字节不变、出现 `.generated.md`、`chapter_docs_kept == 1`；Given 内容未变，Then 不产生 `.generated.md` 且 `chapter_docs_kept == 0`。
+- 落点：`generation/archive.py`（`archive_novel` + 内嵌 `write_chapter_doc`）。测试：`test_archive.py`（19 例，含 `ChapterDocProtectionTests` 4 例）。
 
 **FR-09 资产库读写接口** ✅
-- 描述：`/api/assets` 11 端点：列小说、列提示词、列章节、读文档、读单条、保存编辑、定稿、重渲染、**删条目、删小说、列回收站**。
-- 规则：正文只在 `.md`，清单只存路径/hash/状态；编辑只动正文，禁止改 id/category/asset_name，禁止回填资产 `prompt`；`approve` 仅允许 `edited → approved`；`regenerate` 用 `.generated.md` 覆盖主文件回 draft。
+- 描述：`/api/assets` 10 端点：列小说、列提示词、列章节、读文档、读单条、保存编辑、重渲染、**删条目、删小说、列回收站**。
+- 规则：正文只在 `.md`，清单只存路径/hash/状态；编辑只动正文，禁止改 id/category/asset_name，禁止回填资产 `prompt`；`regenerate` 用 `.generated.md` 覆盖主文件回 draft。`approved` 已取消，老清单里的该值读入时迁移为 `edited`。
 - **删除口径**：两级（条目 / 整本小说），一律**移入 `assets/_trash/<时间戳>~<小说>~<kind>~<标签>/` 而不是直接抹盘**（遵循「可归档、不可静默清理」）。条目级删的是**整个条目目录**（资产事实 + 提示词 + 已出图 + 备份副本），并同步摘掉清单 `entries[]`/`images[]`；被摘的索引另存 `_deleted_manifest.json` 进回收站，否则手工恢复目录后清单查不到（实测踩到）。小说级连带 `章节/`、`图片/`、`视频/`、`_media/jobs/`、`trace.jsonl`、`_manifest.json`；**刻意不动** `assets/_media_ledger.json`（跨小说共用的全局计费账本，钱已花出去）。
 - **彻底删除口径**：`DELETE /trash/{name}` 抹一项、`DELETE /trash` 清空全部，**真删盘、不可恢复**。回收站只进不出就没法当垃圾站用——删错了能找回，删对了也永远清不掉，磁盘只涨不落。只接受 `_trash/` 直接子目录，`../` 一律拒绝；不碰 `_trash/` 本身。前端必须二次确认，措辞与普通删除**必须不同**（普通删除只是移到回收站，能找回）。
 - **恢复口径**：`POST /trash/{name}/restore` = **挪回目录 + 照 `_deleted_manifest.json` 补回清单索引**。只挪目录不补索引的话，磁盘有文件、清单没条目，资产库不显示、接口按 id 也找不到（实测踩到）。同名条目已重新生成时拒绝覆盖（`InvalidTransition`），按 id 去重避免造重复条目。
-- 验收：Given 条目为 `approved`，When 重跑生成，Then 主文件不被覆盖，hash 变化另写 `.generated.md`；Given 越界 path，Then 400。
+- 验收：Given 条目为 `edited`，When 重跑生成，Then 主文件不被覆盖，hash 变化另写 `.generated.md`；Given 越界 path，Then 400。
 - 落点：`api/assets.py:42-97`；`generation/asset_store.py:96-545`。测试：`test_asset_store.py`（50 例，含删除 19 例、恢复 9 例、彻底删除 9 例）。
 
 **FR-10 三态保护与模板对照** ✅
-- 描述：`draft → edited → approved`；模板 hash 变化时对已编辑/定稿条目只写对照副本。
-- 验收：Given `approved` 条目 + 新模板版本，When 归档，Then 主文件 hash 不变、出现 `<名>-图片提示词.generated.md`。
+- 描述：`draft → edited`；模板 hash 变化时对已编辑条目只写对照副本。
+- 验收：Given `edited` 条目 + 新模板版本，When 归档，Then 主文件 hash 不变、出现 `<名>-图片提示词.generated.md`。
 - 落点：`generation/archive.py:310-355`；`generation/asset_store.py:350-375`。
 
 ### M4 设定图出图（S7，文生图）✅
@@ -373,10 +393,37 @@
 - 验收：Given 取消操作，When 点击，Then 停止流并不再追加消息。
 - 落点：`frontend/src/App.vue:226-304`；`frontend/src/api.ts:366, 587-628`。前端暂无自动化测试。
 
+**FR-20a 提问节点条（对话跳转锚点）** ✅
+- 描述：对话页右侧浮层，**每条用户提问生成一个节点**，点击滚回该次对话开头（`scrollIntoView`，`scroll-margin-top` 留 14px 空隙）；节点显示序号 + 标题（取原文首行）+ 小说名；滚动时按视口顶部 90px 判定当前节点并高亮；底部「回到最新 ↓」滚到底；可收起成右侧竖排小把手，收起后正文右边距回收。
+- 规则：① 节点只从 `role === "user"` 的消息生成，助手消息不产生锚点；② 节点条是**浮层不占正文宽度**，但正文右侧必须预留同等宽度（`padding-right: 240px`），否则气泡被压住；③ 收起态下正文右边距必须还原，否则右边空一大块；④ 窄屏（<1100px）随侧栏一起让位。
+- 验收：Given 对话已有多轮提问，When 点击第 2 个节点，Then 滚到第 2 条提问的顶部且该节点高亮；When 点击「回到最新」，Then 滚到内容底部。
+- 落点：`frontend/src/App.vue` 的 `questions` / `activeNodeId` / `scrollToNode` / `scrollToBottom` / `onThreadScroll`。前端暂无自动化测试。
+- **注意**：这是用户明确要求保留的功能，重设计时不得丢失。
+
+**FR-20b 会话列表（历史会话）** ✅
+- 描述：对话页二级栏列出历史会话，按时间分组（今天/昨天/更早）；每条显示标题（取首次输入首行）+ 章数角标；顶部「+ 新建会话」；点击切到该会话的对话记录。
+- 规则：会话与小说是**弱关联**（一个会话可能先后处理多本小说），所以列表项标题取首次输入而非小说名；章数由后端从 `result` 消息的 `meta.chapters` 累加，**不是生成次数**（旧实现取 `kind === "result"` 条数，一次三章会显示「1 章」）。
+- 验收：Given 存在 3 个历史会话，When 打开对话页，Then 二级栏按时间倒序列出且当前会话高亮；When 点击「+ 新建会话」，Then 清空主区对话并进入新会话（**懒创建**：第一条消息发出时才落盘，避免空会话堆积）。
+- **实现口径**：会话落 `assets/_sessions/<id>.json` + `_index.json` 索引（列表页只读索引，不读正文）；删除走 `_sessions/_trash/` 软删除，与 `assets/_trash/` **分开**（载体与恢复机制不同）。
+- **接口**：`GET /api/sessions?deleted=` 列表、`POST /api/sessions` 新建、`GET /api/sessions/{id}` 详情、`PATCH` 改名、`POST /{id}/messages` 追加、`DELETE /{id}` 软删、`POST /{id}/restore` 恢复、`DELETE /{id}/purge` 彻底删、`POST /{id}/chat` 自由对话（SSE）。
+- **会话只存指针**：`result` 消息存小说名 + 章数 + 计数，**不含生成产物正文**。回看时正文从 `assets/` 读，因此会话记录不会与磁盘真相冲突。代价：刷新后不能在对话里原地重看五类表格，需跳资产库。
+
+**FR-20c 双模式输入** ✅
+- 描述：输入框区分「自由对话」与「AIGC 制作」两种模式。对话模式问答用户问题；AIGC 模式完成生图生视频的前置工作（五类产物）。
+- 规则：模式是**每条消息的属性**（存 `mode`），不是会话属性——一个会话可既有问答又有生成。切换模式不清空另一模式草稿。
+- **自由对话范围**：问答 + 只读资产库（四个只读工具：列小说 / 列章节 / 读文档 / 列提示词）。**不能写文件**，也不能触发出图出片（钱闸门 `preview→confirm→run` 是人的动作）。
+- 验收：Given 资产库里有《全球死考》，When 在对话模式问「有几章」，Then 助手调 `chat_list_chapters` 并回答章数；When 问一本已删除的小说，Then 回复「查不到」而不是报错断流。
+
+**FR-20d 结构化章节输入** ✅
+- 描述：小说名 / 章节标题 / 正文三者分开。每章一张卡片，标题只填名字（「雨夜来客」），序号由服务端按位置补成「第二章：雨夜来客」。
+- 规则：已含「第X章」或惯用节名（序章/楔子/终章）的标题**原样保留**，不重复编号。正文**逐字不改**（不做 `strip()`、不做空白归一化）。
+- 验收：Given 填三章且只写名字，When 发送，Then 归档到 `第一章/ 第二章/ 第三章/`；Given 标题写「序章」，Then 目录名是「序章」且排在第一章之前。
+- **兼容**：旧 `content`（标题与正文同框）路径保留；`chapters` 非空时忽略 `content` 并在响应 `warnings` 里说明，不静默丢弃。
+
 **FR-21 资产库与出图抽屉** ✅
-- 描述：资产库按四类折叠、本地搜索（`includes` 忽略大小写）、未定稿过滤；提示词编辑/定稿/重渲染；`ChapterAssetDrawer` 与 `RefineDrawer` 在对话页闭环出图/选版/迭代；`useAssetMedia.ts` 封装共用出图流程。
-- 规则：前端本地检索，无后端搜索端点；定稿/已编辑条目受保护（后端校验）。
-- 验收：Given 过滤未定稿，When 切换开关，Then 只显示非 `approved` 条目。
+- 描述：资产库按四类折叠、本地搜索（`includes` 忽略大小写）、未完成过滤；提示词编辑/重渲染；`ChapterAssetDrawer` 与 `RefineDrawer` 在对话页闭环出图/选版/图生图；`useAssetMedia.ts` 封装共用出图流程。
+- 规则：前端本地检索，无后端搜索端点；已编辑条目受保护（后端校验）；绿标按事实推导——条目 `has_image`、章节 `videos_complete`。
+- 验收：Given 勾选「仅看未完成」，When 切换开关，Then 条目只留 `has_image=false` 的、章节只留 `videos_complete=false` 的。
 - 落点：`frontend/src/AssetLibrary.vue`、`ChapterAssetDrawer.vue`、`RefineDrawer.vue`、`useAssetMedia.ts`。前端暂无自动化测试。
 
 ### M7 平台能力（贯穿）✅（有偏差）
@@ -488,7 +535,7 @@
 | --- | --- | --- | --- |
 | M10-FR1 | 视频预览 | `<video>` 播放器，支持版本切换（vN） | Given 条目有多版本视频，When 切换版本，Then 播放对应 mp4 |
 | M10-FR2 | 异步任务管理 | 展示任务状态（planned/confirmed/submitted/polling/done/collected/failed），轮询中转圈，完成打勾，失败可单独重跑 | Given 任务 polling，When 前端展示，Then 显示轮询中且可重跑失败项 |
-| M10-FR3 | MOTION/GROUP 列表编辑 | 视频提示词三态编辑（draft/edited/approved），对齐图片提示词三态 | Given MOTION 处于 draft，When 用户编辑保存，Then 状态→edited |
+| M10-FR3 | MOTION/GROUP 列表编辑 | 视频提示词两态编辑（draft/edited），对齐图片提示词两态 | Given MOTION 处于 draft，When 用户编辑保存，Then 状态→edited |
 | M10-FR4 | SSE 进度复用 | 复用图片 SSE 框架，事件 `progress→media→done/error`；按 5.4 处理轮询中间态 | Given 视频投产，When SSE 推送，Then 前端按进度渲染 |
 
 **代码落点（M10 已落地）**
@@ -497,9 +544,9 @@
 | --- | --- | --- |
 | M10-FR1 | `frontend/src/VideoPromptPanel.vue` | `<video controls>` 播放当前选用版；版本 chip 切换（`selectVideo` 后三处 `selected` 一起改） |
 | M10-FR2 | `frontend/src/useVideoProduction.ts` | `VIDEO_STATE_LABEL` 七态文案、`isRetryable`、`loadJobs` 轮询（3s，无 polling 任务即停）、`collectOne` 收尾取回、`retryOne` 单独重跑 |
-| M10-FR3 | `VideoPromptPanel.vue` + `api.ts` | 三态编辑：`getVideoPrompt` 读正文、`saveVideoPrompt`（→edited）、`approveVideoPrompt`（edited→approved）；`compileVideoPrompts` 在无文档时从分镜编译 |
+| M10-FR3 | `VideoPromptPanel.vue` + `api.ts` | 两态编辑：`getVideoPrompt` 读正文、`saveVideoPrompt`（→edited）；`compileVideoPrompts` 在无文档时从分镜编译。定稿按钮已删，完成度按「全部投产条目都有成片」推导 |
 | M10-FR4 | `api.ts#generateVideoStream` | 复用图片那套 `fetch` + `ReadableStream` 解析；事件 `progress`(含 polling 中间态与 progress 百分比) → `media` → `done`/`error` |
-| 入口 | `frontend/src/AssetLibrary.vue` | 章节树里「分镜.md」与「视频提示词.md」两行都有「出片」按钮，按章打开面板。**必须挂两处**：只挂 `视频提示词.md` 会死锁——没编译就没有那行，没那行就进不去面板点编译 |
+| 入口 | `frontend/src/AssetLibrary.vue` | 章节树**一章一行**，点开是章节页：左区「分镜 / 角色站位 / 视频提示词」三个**可切换页签**（一次只显示一块、吃满左区宽度），右区「出片」（`VideoPromptPanel` 内联栏）始终在、不被 tab 化。出片不再是面板头按钮 + 弹框，也不是列表行上散落的按钮——投产前要对着分镜核对镜号/时长，弹框会把分镜盖住。**不做三栏并排**（宽度不够，1240px 时站位栏只剩 216px）；左右两栏在 < 820px 改上下堆叠。 |
 
 ---
 
@@ -543,7 +590,7 @@ collect ──(只取既有远端结果, mark_done)──> done
 
 ### 9.3 提示词三态状态机 ✅
 
-`draft --保存--> edited --定稿--> approved`；`approved/edited` 被重渲染时主文件不动，另写 `.generated.md`；`regenerate` 用对照副本覆盖回 `draft`。
+`draft --保存--> edited`；`edited` 被重渲染时主文件不动，另写 `.generated.md`；`regenerate` 用对照副本覆盖回 `draft`。原 `--定稿--> approved` 一环已删除。
 
 ### 9.4 章内 agent 闸门 ✅
 
@@ -813,10 +860,8 @@ assets/_media_ledger.json             # 全局日额度账本（60 天，✅ 按
 | | GET | `/novels/{novel}/document?path=` | 读归档 Markdown | ✅ |
 | | GET | `/prompts/{id}` | 读单条（含模板对照） | ✅ |
 | | PUT | `/prompts/{id}` | 保存编辑 → edited | ✅ |
-| | POST | `/prompts/{id}/approve` | 定稿 → approved | ✅ |
 | | POST | `/prompts/{id}/regenerate` | 采用模板副本回 draft | ✅ |
 | | GET/PUT | `/video-prompts/{id}` | 读/编辑视频提示词 | ✅ |
-| | POST | `/video-prompts/{id}/approve` | 视频提示词定稿 | ✅ |
 | | DELETE | `/prompts/{id}` | 删除条目（整目录移入回收站） | ✅ |
 | | DELETE | `/novels/{novel}` | 删除整本小说（连带媒体与任务记录） | ✅ |
 | | GET | `/trash` | 回收站内容（含 kind/label/files/restorable） | ✅ |

@@ -136,11 +136,11 @@
 - **GROUP 归组是纯函数**：单镜 ≥4s 走单拍；<4s 的碎片镜向后贪心并组（凑够 4s 前必须继续吃、够 4s 后只吃碎片镜），
   同场次才可并组，组时长 = 成员之和 ≤ 15s。单镜超 15s 抛 `UnsupportedShotError` 要求回 S4 拆镜，
   **绝不生成超长组**（`OPT-1`）。全集不重不漏由 `check_coverage` 独立核对。
-- **落盘与三态**：正文只在 `章节/<章节>/视频提示词.md`（唯一事实源），`_manifest.json` 的 `video_prompts[]`
-  只存索引与 hash。`draft` 覆盖重跑；`edited` / `approved` 不碰主文件，模板 hash 变了另写 `.generated.md`。
+- **落盘与两态**：正文只在 `章节/<章节>/视频提示词.md`（唯一事实源），`_manifest.json` 的 `video_prompts[]`
+  只存索引与 hash。`draft` 覆盖重跑；`edited` 不碰主文件，模板 hash 变了另写 `.generated.md`。
   **机检阻断项非空即整份不落盘**——`VID-15` 要求不重不漏，写一份缺镜的文档比不写更糟。
 - **接口**：`POST /api/pipeline/video-prompts`（编译+机检+落盘）；`GET /api/assets/novels/{novel}/video-prompts`、
-  `GET|PUT /api/assets/video-prompts/{id}`、`POST /api/assets/video-prompts/{id}/approve`（三态读写）。
+  `GET|PUT /api/assets/video-prompts/{id}`（两态读写）。
 - **不做的**：本层不碰钱（`MEDIA_*` 配置与预览计费属 M9）、不生成视频、不绑定真实样音。
 
 ### S7 提交投产（`$short-drama-produce`）
@@ -295,7 +295,7 @@ S7 的第二条分支：一个 `MOTION-...` / `GROUP-...` → 一条 mp4。**闸
 
 ### 资产归档（`POST /api/pipeline/generate-novel` 自动生成）
 
-`/generate-novel` 成功后，用请求里的**小说名 + 章节标题 + 逐章产出**自动落一份目录树到仓库根 `assets/`（配置 `LLM_ASSET_ROOT` 可改，默认 `<仓库>/assets`）。这是对 JSON 响应的**补充**，不是替代；归档失败只记日志、不改响应、不让已成功的生成变 500。落盘格式统一 Markdown，与技能包的文档链路对齐。
+`/generate-novel` 成功后，用请求里的**小说名 + 章节标题 + 逐章产出**自动落一份目录树到仓库根 `assets/`（配置 `LLM_ASSET_ROOT` 可改，默认 `<仓库>/assets`）。这是对 JSON 响应的**补充**，不是替代；归档失败只记日志、不改响应。落盘统一 Markdown，与技能包文档链路对齐。
 
 ```
 assets/<小说名>/                     # 小说名来自请求，逐字保留、只做文件名净化
@@ -335,13 +335,13 @@ assets/<小说名>/                     # 小说名来自请求，逐字保留�
 - **S3 边界**：只产 `IMG-...` 提示词，不生成图片、不绑定 `REF-...` 参考图（一律写「无外部参考」）、
   不拍板字迹规则（道具默认无可读字，需可读字句时人工按 `IMG-07` 改写）；连戏锁也需出图前人工复核。
   站位与分镜仍属 S4，不在本阶段产出。
-- **章节默认只落站位与分镜**：归档阶段每章只写 `角色站位.md` 和 `分镜.md`，不落原文（原文逐字保真以输入与响应为准，归档层不复制正文）。`视频提示词.md` 是 S6 的产物，由 `POST /api/pipeline/video-prompts` 在分镜定稿后另行落盘，**不由归档层生成**（S6 要等人确认分镜冻结）。`assets_only` 模式没有站位/分镜，仍按资产部分归档。
+- **章节默认只落站位与分镜**：每章只写 `角色站位.md` 与 `分镜.md`，不落原文（原文保真以输入与响应为准）。`视频提示词.md` 属 S6，由 `POST /api/pipeline/video-prompts` 在分镜定稿后落盘，**不由归档层生成**。`assets_only` 模式仍按资产部分归档。
 - **文件名净化、防越界**：小说名/角色名/场景名/道具名/章节名一律经统一净化——去路径分隔符与控制字符、`..` 与纯点名替换为占位名、同名冲突加序号；条目名撞上保留目录名（`角色`/`场景`/`道具`/`章节`）时同样加序号，不往分类目录里塞条目；禁止任何名字跳出 `<小说名>/` 目录。
-- **幂等覆盖 + 人工修订保护**：同小说名 + 同名条目重跑覆盖原文件（临时文件 + 原子重命名），不追加旧内容。唯一的例外是图片提示词：已编辑 / 已定稿的条目（见 `_manifest.json` 三态）不被重跑覆盖，新模板版本另写 `<名称>-图片提示词.generated.md` 对照副本，由人决定是否采用。归档不做静默清理——旧名字残留目录不删。
-- **失败语义**：归档异常（磁盘只读、路径非法等）只写 error 日志并回告空/部分报告，生成结果照常返回；归档不是生成的前置闸门。
-- **存量迁移**：结构变更前的旧目录（角色/场景平铺在小说根、道具挂角色目录）不会自动搬家。用一次性脚本 `backend/tests/manual/migrate_asset_layout.py`（本地目录，不入库）处理：先 `--dry-run` 看计划，再执行；按清单 `category` / 文档标题逐文件判定类别，只移动不删除，目标已存在则报冲突跳过，搬完清空空壳目录（`--keep-empty` 保留）。
+- **幂等覆盖 + 人工修订保护**：同小说名 + 同名条目重跑覆盖原文件（临时文件 + 原子重命名），不追加旧内容。两类例外：① 已编辑的图片提示词不被覆盖，新模板另写 `.generated.md`；② **章节 `角色站位.md` / `分镜.md` 已有内容绝不覆盖**——创作文档常被手改，`write_chapter_doc` 三条：不存在则写 / 内容相同（`rstrip()` 比较）不写不计数 / 内容不同则主文件不动、另写 `.generated.md` 并计 `chapter_docs_kept`。归档不做静默清理。
+- **失败语义**：归档异常只写 error 日志并回告部分报告，生成结果照常返回；归档不是前置闸门。
+- **存量迁移**：旧平铺目录不自动搬家，用 `backend/tests/manual/migrate_asset_layout.py`：先 `--dry-run` 再执行，只移动不删除，撞名跳过。
 
-### 资产库：清单、三态与读写接口
+### 资产库：清单、两态与读写接口
 
 归档目录是**唯一事实源**，前端不再从响应里读资产，而是读目录 + 清单。每本小说目录下有一份 `_manifest.json`：
 
@@ -353,11 +353,16 @@ assets/<小说名>/_manifest.json       # 提示词条目清单 + 出图索引 +
 ```
 
 - **稳定 id**：`id = img-<category>-<hash8>`，hash8 = sha1(f"{category}:{asset_name}") 前 8 位；资产顺序变化不漂移。`img_id`（`IMG-CHAR-001` 等）只作展示标签，不用于定位。API 按 `id` 寻址。
-- **三态状态机**：`draft`（模板生成）→ `edited`（人工保存过）→ `approved`（定稿）。`archive.py` 渲染写盘时：无条目则建 draft；draft 则覆盖并更新 hash；edited/approved 则**跳过主文件**、若模板正文 hash 变化则写 `.generated.md` 对照副本。定稿的条目永不被动到，除非人工显式重渲染。
+- **两态状态机**：`draft`（模板生成）→ `edited`（人工保存过）。`archive.py` 渲染写盘时：无条目则建 draft；draft 则覆盖并更新 hash；edited 则**跳过主文件**、若模板正文 hash 变化则写 `.generated.md` 对照副本。
+- **没有 `approved`（定稿已取消，2026-12-04）**：它原先唯一独立的作用就是「归档不覆盖」，而 `edited` 做的是同一件事——`archive.py` 里两个状态走同一分支，`approved` 没带来任何额外保护。产出侧（`app/media/`）也从不检查它，所以「不定稿也能出图出片」。绿标改由**事实**推导，不再由人手工声明：
+  - 条目：`has_image`（`manifest.images[]` 里有该条记录）→ `list_prompts` 填充
+  - 章节：`videos_complete`（`video_total > 0 且 video_done == video_total`）→ `list_chapters` 用 `_chapter_video_progress` 交叉比对 `video_prompts[].items` 与 `videos[]`。分母是**投产条目**，被 GROUP 吸收的碎片镜不计入（它们不能独立投产，算进去会让整章永远显示未完成）。
+  - 存量兼容：老清单里的 `approved` 由 `PromptEntry._migrate_legacy_approved` 读成 `edited`，不迁移会让 Pydantic 校验抛错、整本书读不出来。
 - **正文只在文件里**：清单存路径与 hash，不存正文；读接口从 `path` 读实际文件，写接口原子写回并刷新 hash。这样手工改文件仍生效、清单只是索引。
-- **接口（`app/api/assets.py`，前缀 `/api/assets`）**：`GET /novels` 列小说（带提示词三态计数与章节数）；`GET /novels/{novel}/prompts` 列提示词条目（按 category 分组、带状态）；`GET /novels/{novel}/chapters` 列章节目录与其下文档；`GET /novels/{novel}/document?path=` 读任意归档 Markdown（章节站位/分镜只读）；`GET /prompts/{id}` 读单条（含模板对照）；`PUT /prompts/{id}` 保存编辑（校验 `IMG-...` 结构、合法状态迁移）；`POST /prompts/{id}/approve` 定稿；`POST /prompts/{id}/regenerate` 用 `.generated.md` 覆盖主文件回 draft；`DELETE /prompts/{id}` 删条目、`DELETE /novels/{novel}` 删整本小说、`GET /trash` 列回收站（见下「删除」）。
-  视频提示词另有一组：`GET /novels/{novel}/video-prompts` 列各章索引、`GET|PUT /video-prompts/{id}` 读/存（状态置 edited）、`POST /video-prompts/{id}/approve` 定稿（只允许 edited → approved）。路径安全：novel 名与 id 都经净化 + `resolve()` 越界校验，document 的 `path` 同样校验必须落在小说目录内且只允许 `.md`，禁止读 `<asset_root>` 外任何文件。
-- **章节与提示词分开管**：章节没有 `IMG-...` 编号、没有三态状态，**不进 `_manifest.json`**，由 `asset_store.list_chapters` 直接读磁盘 `章节/<章节标题>/` 得到，前端只读展示（不提供编辑/定稿）。提示词条目走清单，两者在资产库页拼成同一棵树展示。
+- **接口（`app/api/assets.py`，前缀 `/api/assets`）**：`GET /novels` 列小说（带提示词两态计数与章节数）；`GET /novels/{novel}/prompts` 列提示词条目（按 category 分组、带状态）；`GET /novels/{novel}/chapters` 列章节目录与其下文档；`GET|PUT /novels/{novel}/document?path=` 读 / **人工保存**章节文档（PUT 只收 `章节/<章节>/分镜.md` 与 `角色站位.md`，直接改主文件；`视频提示词.md` 走专用接口）；`GET /prompts/{id}` 读单条（含模板对照）；`PUT /prompts/{id}` 保存编辑（校验 `IMG-...` 结构）；`POST /prompts/{id}/regenerate` 用 `.generated.md` 覆盖主文件回 draft；`DELETE /prompts/{id}` 删条目、`DELETE /novels/{novel}` 删整本小说、`GET /trash` 列回收站（见下「删除」）。
+  视频提示词另有一组：`GET /novels/{novel}/video-prompts` 列各章索引、`GET|PUT /video-prompts/{id}` 读/存（状态置 edited）。路径安全：novel 名与 id 都经净化 + `resolve()` 越界校验，document 的 `path` 同样校验必须落在小说目录内且只允许 `.md`，禁止读 `<asset_root>` 外任何文件。
+- **章节与提示词分开管**：章节没有 `IMG-...` 编号、没有两态状态，**不进 `_manifest.json`**，由 `asset_store.list_chapters` 直接读磁盘 `章节/<章节标题>/` 得到。章节的完成度同样由事实推导（见上）。提示词条目走清单，两者在资产库页拼成同一棵树展示。
+- **章节文档可人工编辑，与归档保护是两件事（★ 别混）**：`分镜.md` / `角色站位.md` 在前端可编辑，保存走 `PUT /api/assets/novels/{novel}/document?path=`（`asset_store.save_document`），**直接原子写主文件**，不写 `.generated.md`、不复用 `archive.write_chapter_doc`。归档层那条「已有内容绝不静默覆盖」保护的是**重跑生成**（内容不同就主文件不动、另写 `.generated.md`）；人工保存是**用户按下保存**，语义就是要改主文件——套用归档规则会让保存"看起来成功、实际只写了对照副本"。白名单只收这两份：`视频提示词.md` 有结构校验（`validate_video_body`）与清单状态（status / body_hash / items），必须走 `PUT /video-prompts/{id}`，从文档接口写它会让清单停在旧值、`edited` 保护当场失效。只允许编辑已存在的文件（不新建：凭空造一份分镜会让归档层把它当「已有内容」永久保护起来）。
 - **边界**：编辑只动正文，不改 id / category / asset_name（派生关系）；不回填资产 `prompt` 字段（资产是事实源，提示词是派生物，回填会破坏"逐字继承"契约）；不做编辑历史与多人锁（单机工具，原子写足够）。
 
 ### 资产库：删除（`DELETE /prompts/{id}`、`DELETE /novels/{novel}`）
@@ -365,20 +370,29 @@ assets/<小说名>/_manifest.json       # 提示词条目清单 + 出图索引 +
 删除是唯一**不可逆**的写操作，所以两级都走回收站而不是直接 `rm`。
 
 - **一律移入 `assets/_trash/<YYYYMMDD-HHMMSS>~<小说>~<kind>~<标签>/`**，不删盘。同秒删同名目标自动加 `-2` 序号——回收站内部撞名就是真丢数据。同盘用 `os.replace`（原子），跨盘退化成 `shutil.move`。
-- **条目级删的是整个条目目录**，不是只删提示词文件：`角色/王扬/` 下有 `王扬.md`（资产事实）、`王扬-图片提示词.md`（派生）、`图片/`（已出图）、`.bak` 副本。只删提示词会留下没有归属的资产事实与孤儿图片，树上那行还在、点进去却没正文。删完必须同步摘 `_manifest.json` 的 `entries[]` 与 `images[]`，否则会出现「按 id 找到不存在路径」的幽灵条目。
+- **条目级删的是整个条目目录**，不是只删提示词文件：条目下还有资产事实、`图片/`、`.bak`。只删提示词会留下无归属资产与孤儿图片。删完必须同步摘 `_manifest.json` 的 `entries[]` 与 `images[]`，否则出现「按 id 找到不存在路径」的幽灵条目。
 - **被摘掉的索引要另存一份 `_deleted_manifest.json` 进回收站**。这是实测踩到的坑：只挪目录、索引留在原地被删掉，手工恢复目录后磁盘有文件、清单里没有，资产库不显示、接口按 id 也找不到。快照让恢复时能照着补索引。
 - **小说级连带清一切**：`角色/ 场景/ 道具/ 章节/`（创作文档）、`图片/ 视频/`（媒体）、`_media/jobs/`（任务记录）、`_media/trace.jsonl`（资损告警流）、`_manifest.json`（清单）。留着其中任何一部分都会变成无主孤儿，排查资损时反而更难对账。
 - **刻意不动 `assets/_media_ledger.json`**：那是**跨小说共用的全局计费账本**，不是这本小说的资产。删小说就抹掉它等于篡改历史花费记录——钱已经花出去，账本必须留着。
-- **恢复接口 `POST /trash/{name}/restore`**：恢复 = **挪回目录 + 照 `_deleted_manifest.json` 补回清单索引**，两步都做完才算真回来。只挪目录的话磁盘有文件、清单没条目，资产库不显示、接口按 id 也找不到（实测踩到：恢复三个条目后清单只剩 18 条）。同名条目已重新生成时拒绝覆盖，按 id 去重避免造重复条目。
+- **恢复接口 `POST /trash/{name}/restore`**：恢复 = **挪回目录 + 照 `_deleted_manifest.json` 补回清单索引**，两步做完才算真回来（实测只挪目录，恢复三个条目后清单只剩 18 条）。同名条目已重新生成时拒绝覆盖，按 id 去重。
 - **回收站目录名用 `~` 分隔**（`<时间戳>~<小说>~<kind>~<标签>`）：小说名/条目名本身常带 `-`，用 `-` 分隔会让反解出的标签串成 `冒姓琅琊-冒姓琅琊` 这种没法读的样子。`list_trash` 兼容旧 `-` 命名（kind 退化为 unknown，时间戳仍能解析）。
 - **`GET /trash` 回结构化字段而非目录名**：`kind`（novel/prompt）、`label`（可读，如「王扬（角色）」）、`files`（还剩多少文件）、`restorable`（有无索引快照）。只回目录名的话用户看不出删的是什么、也不知道能不能恢复。
 - **彻底删除 `DELETE /trash/{name}` / `DELETE /trash`**：真删盘、不可恢复。回收站只进不出就没法当垃圾站用——删错了能找回，删对了也永远清不掉，磁盘只涨不落。只接受 `_trash/` 直接子目录（`../`、`/` 拒绝），不删文件、不碰 `_trash/` 本身；删前先数文件数再删（事后没法数），回告要报「抹掉多少」。
 - **普通删除与彻底删除的措辞必须不同**：前者是「移入回收站、能找回」，后者是「从磁盘永久删除、无法恢复」。两者共用一套文案会让用户以为彻底删除还能恢复——前端用独立确认框 + 红色警示块 + 「确认永久删除」按钮。
 - **回收站目录本身不许当小说删**：`delete_novel("_trash")` 直接拒绝，否则回收站会自我吞噬。
-- **前端**：条目行一个「删」按钮（低存在感：平时 `opacity: 0`，行 hover 才浮现，高危操作不该靠扎眼取胜）、顶栏一个「删除本小说」（中性灰，hover 才转警示色），两级共用同一个确认框，把「连带会删掉什么」逐项摆出来，并明说「移入 `_trash/`，不会立即从磁盘消失」。删除后回告里的 `trash_path` 必须展示。
-- **回收站面板三个出口**：每项「恢复 / 彻底删除」，面板头「清空回收站」（无内容时隐藏）。少了「彻底删除」回收站就只进不出。
-- **回收站入口必须常驻可点**：顶栏一个「回收站」按钮（空的时候也显示），点开是能看内容、能恢复的面板。只在有内容时显示一行灰字「N 项」等于没有这个功能——用户会直接反馈「根本没看到回收站」。
+- **前端**：条目行一个「删」按钮（平时 `opacity: 0`，行 hover 才浮现）、树栏底部一个「删除本小说」（中性灰，hover 才转警示色）。两级共用同一个确认框，逐项摆出「连带会删掉什么」，并明说「移入 `_trash/`，不会立即从磁盘消失」。删除后回告里的 `trash_path` 必须展示。回收站每项「恢复 / 彻底删除」、页头「清空回收站」（无内容时隐藏）；入口常驻，空时也显示。
 - **删小说后要通知 App**：对话页的「已归档小说」下拉由 App 独立加载，`AssetLibrary` 通过 `@novels-changed` 事件通知它刷新；`goGenerate()` 切回对话页时也重新拉一次。否则删掉的小说会一直留在下拉里。
+
+### 前端布局（三栏铺满）
+
+`AppShell.vue`：图标条 56px + 二级面板 300px + 主区 `minmax(0, 1fr)`，**无 `max-width`**（旧版 `.wrap` 的 980px 是宽屏留白根因）。资产库内部再分树栏 + 详情，章节分镜与条目详情互斥。**回收站是图标条第三个一级入口**，不在资产库内部：`_trash/` 跨小说，删掉整本后资产库已无该书，回收站仍要能看到并恢复它。断点 1100px 收浮层。硬约束（详见 `docs/frontend.md`）：整页不滚 + 滚动区 `min-height: 0`；遮罩 `position: fixed` 不参与栅格；侧栏隐藏时栅格同步变两列；不要全局 `scroll-behavior: smooth`。
+
+- **提问节点条不得丢失**：对话页右侧浮层，每条提问一个锚点，点击滚回该次对话开头，底部「回到最新 ↓」。用户明确要求保留；浮层不占宽度，但正文右侧须预留同等宽度，收起后须还原。
+- **资产库树栏**：行只显示条目名（无 `xxx.md`、无统计小字、无缩略图）；顶栏动作用图标（刷新跟小说名，展开/折叠跟搜索框）；「删除本小说」钉最底部独立成区。详情栅格 `0.72fr : 1.28fr`，设定图占宽、`contain` 不裁切；窄屏堆叠。
+- **章节页：左区三页签 + 右区出片**：点章节进主区，左区「分镜 / 角色站位 / 视频提示词」是**三个可切换页签**，同一时刻只显示一个、吃满左区宽度，各自内滚；右区「出片」（`VideoPromptPanel` 内联栏）**始终在、不被 tab 化**。**三个页签都可编辑**（`<textarea>`，与图片提示词同一套「面板定高 → textarea 内滚」口径），编辑入口**只在左区**——右栏不提供编辑，也**不显示正文**（全文就在同屏左侧，右栏再摆一份纯属重复，还让人分不清哪份是当前版本），只留编译 / 投产条目一览表 / 逐条投产 / 播放器与版本切换 / 技术档案。**条目表在右栏开头、不在左区**：投产时要对着条目核镜号与时长，表放投产那一栏才顺手，左区三个页签因此口径一致（各只有一份可编辑正文）。**不做三栏并排**：宽度不够，实测 1240px 时站位栏只剩 216px，Markdown 一行折成两三个字。出片**不再是章节头上的按钮 + 弹框**——投产前要对着分镜核对镜号/时长，弹框会把分镜盖住。左区滚动容器只有一个（`.pane-scroll`），三个面板用 `v-show` 保住各自 DOM，滚动位置按页签分别记账，切回不丢。**草稿按页签独立保存**（分镜/站位在父级 `chapterDrafts`、视频提示词在子组件），切页签不丢；有未保存修改时页签上有圆点、章节头有「未保存」徽标；**切章 / 关页 / 切小说**会弹确认框（保存并离开 / 丢弃修改 / 留下），切页签不拦（`v-show` 保住了内容）。章节页的堆叠断点是 **820px**（低于它左右两栏改上下堆叠），**不是 1240px 也不是外壳的 1100px**：外壳收二级栏后主区反而变宽，两个断点约束的对象不同，不要合并。`novel` + `chapter` 必须一路带到 preview/generate（`entry_id` 是章内编号，B-16）。
+- **会话列表**：已实现，见 PRD FR-20b。落 `assets/_sessions/<id>.json` + `_index.json`；列表只读索引、不读正文；软删走 `_sessions/_trash/`（与 `assets/_trash/` 分开，载体与恢复机制不同）；新建是**懒创建**（第一条消息发出才落盘，避免空会话堆积）。
+- **双模式输入**：输入框分「自由对话」与「AIGC 制作」，见 PRD FR-20c。模式是**每条消息的属性**（存 `mode`），不是会话属性——一个会话可既有问答又有生成，历史回看才分得清。自由对话范围是问答 + **只读**资产库（四个只读工具），不能写文件、不能触发出图出片（钱闸门是人的动作）。
+- **结构化章节输入**：小说名 / 章节标题 / 正文三者分开，见 PRD FR-20d。每章一张卡片，标题只填名字，序号由 `generation/chapter_titles.py` 按位置补成中文数字（与磁盘既有 `第一章/` 目录一致；产阿拉伯数字会让同一本书重跑多出重复目录）。已含「第X章」或惯用节名（序章/楔子/终章）的原样保留。正文**逐字不改**。
 
 ### 生成进度流（`POST /api/pipeline/generate-novel/stream`）
 
@@ -439,16 +453,16 @@ ai_skit/
 │   │   ├── main.py              # FastAPI 入口 + 日志初始化 + 中间件挂载
 │   │   ├── api/                 # HTTP 接口层：pipeline / assets / media 三个路由 + errors.py（异常→状态码收口）
 │   │   │   ├── pipeline.py      # /generate-novel、/generate、/skills
-│   │   │   ├── assets.py        # 资产库读写：列小说/列提示词/读单条/保存编辑/定稿/重渲染（路径安全校验）
+│   │   │   ├── assets.py        # 资产库读写：列小说/列提示词/读单条/保存编辑/重渲染（路径安全校验）
 │   │   │   ├── media.py         # 出图：preview / generate（SSE）/ collect / images / file
 │   │   │   └── media_video.py   # 出片：video/preview / video/retry / video/generate（SSE）/ video/collect / video/jobs / video/audit / videos / video/file
 │   │   ├── core/                # 核心层：config.py（配置）+ schemas.py（数据契约）
 │   │   ├── generation/          # 生成层：prompts → chains → llm → agent → graph + chapters.py + mock_data.py
 │   │   │   ├── graph.py         # LangGraph：split → generate（按章回环，内部进 agent）→ finalize；节点内 get_stream_writer 发进度
-│   │   │   ├── archive.py       # 资产归档：final → assets/<小说名>/ 目录树（Markdown、跨章去重、原子写、尊重三态）
+│   │   │   ├── archive.py       # 资产归档：final → assets/<小说名>/ 目录树（Markdown、跨章去重、原子写、尊重两态）
 │   │   │   ├── image_prompts.py # S3 图片提示词：资产事实 + 固定版式模板 → IMG-...（纯函数、零 LLM）
 │   │   │   ├── video_prompts.py # S6 视频提示词：定稿分镜 → MOTION/GROUP + 机检 + 落盘（至多 1 次 LLM）
-│   │   │   └── asset_store.py   # 资产库清单：_manifest.json 读写、稳定 id、三态迁移、路径安全
+│   │   │   └── asset_store.py   # 资产库清单：_manifest.json 读写、稳定 id、两态迁移、路径安全
 │   │   ├── observability/       # 可观测层：logging.py（日志回调）+ usage.py（token 提取）+ middleware.py（请求中间件）
 │   │   ├── media/               # ★ 出图层（S7 设定图）：端口 + provider + 任务层
 │   │   │   ├── contract.py      # MediaProvider 端口、MediaRequest/Capabilities/MediaResult、错误分类
@@ -481,6 +495,10 @@ ai_skit/
 ├── _media/jobs/<job_id>.json      # 任务状态（每本小说一套；图片 mj-* / 视频 mv-*，同目录靠前缀区分）
 ├── _media/trace.jsonl             # 视频资损告警流（event=video_alert，append-only）
 ├── _trash/<时间戳>~<小说>~<kind>~<标签>/  # 删除的东西都在这（不直接抹盘）；条目级另带 _deleted_manifest.json
+├── _sessions/                     # 会话持久化（跨小说，所以挂在资产根、不在小说目录下）
+│   ├── _index.json                # 列表索引：列表页只读它，不读会话正文
+│   ├── <id>.json                  # 单个会话：title / messages[] / meta
+│   └── _trash/                    # 会话软删除（与 assets/_trash/ 分开：载体与恢复机制不同）
 ├── 角色/<角色名>/                 # 固定分类目录；其下才是 <条目名>/ 目录
 │   └── 图片/                      # S7 出图产物：<条目名>-vN.png + <条目名>-vN.json（sidecar）
 ├── 场景/<场景名>/                 #   每目录：<条目名>.md + <条目名>-图片提示词.md
