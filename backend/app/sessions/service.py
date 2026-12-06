@@ -154,8 +154,21 @@ def list_sessions(
 
     `include_deleted` 不是"包含"，而是"只看已删"——列表页与回收站是两个视图，
     混在一起会让前端不得不自己过滤，容易漏掉一边。
+
+    **索引为空时自动重建一次**：`load_index` 对损坏/缺失的索引返回空索引（列表空着
+    比 500 好），但如果就此返回空列表，磁盘上的会话文件永远不会被发现——用户会以为
+    所有会话都丢了，而且没有任何入口能找回。这里兜一道：索引里一条都没有、磁盘上
+    却有会话文件时，说明索引丢了或坏了，扫盘重建。
+
+    只在"索引空"时触发，不在"索引少几条"时触发：后者可能是并发写入的正常中间态，
+    每次列表都扫盘会让列表页变成 O(文件数) 的磁盘遍历。
     """
-    rows = store.load_index(root).get("sessions", [])
+    index = store.load_index(root)
+    rows = index.get("sessions", [])
+    if not rows:
+        rebuilt = store.rebuild_index(root)
+        if rebuilt.get("sessions"):
+            rows = rebuilt["sessions"]
     if include_deleted:
         return [r for r in rows if r.get("deleted_at")]
     return [r for r in rows if not r.get("deleted_at")]
