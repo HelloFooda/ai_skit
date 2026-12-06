@@ -206,11 +206,41 @@ export interface AssetDocument {
   body: string;
 }
 
+/**
+ * 从失败响应里取出可读的错误文案。
+ *
+ * FastAPI 的 `detail` 有两种形态：业务错误是**字符串**（如「会话不存在」），
+ * 而 Pydantic 校验失败（422）是**数组**——`[{type, loc, msg}, ...]`。
+ * 直接 `new Error(err.detail)` 遇到数组会显示成 `[object Object]`，
+ * 用户看到「请求失败：[object Object]」完全不知道是第几章超了字数。
+ */
+export function errorMessage(err: unknown, fallback = "请求失败"): string {
+  const detail = (err as { detail?: unknown } | null)?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        const entry = item as { loc?: unknown[]; msg?: string };
+        const loc = Array.isArray(entry.loc) ? entry.loc.filter((p) => p !== "body") : [];
+        // loc 形如 ["body","chapters",0,"content"] → 「chapters[0].content」
+        const where = loc.reduce<string>((acc, part) => {
+          if (typeof part === "number") return `${acc}[${part}]`;
+          return acc ? `${acc}.${part}` : String(part);
+        }, "");
+        const msg = entry.msg ?? "";
+        return where ? `${where}: ${msg}` : msg;
+      })
+      .filter(Boolean);
+    if (parts.length) return parts.join("；");
+  }
+  return fallback;
+}
+
 async function assetFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, init);
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
   return res.json();
 }
@@ -383,7 +413,7 @@ export async function generatePackage(req: GenerateRequest): Promise<GenerateRes
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
   return res.json();
 }
@@ -456,6 +486,12 @@ export interface NovelGenerateResponse {
   total_storyboards: number;
   injection_warning: boolean;
   gate_issue_count: number;
+  /**
+   * 非致命提示（如「同时给了 chapters 与 content，已忽略后者」）。
+   * 与 `archive.errors` 分开：那个是落盘局部失败，这个是请求层面的取舍说明。
+   * 后端特意说明「不能静默丢弃」，前端也必须展示出来。
+   */
+  warnings: string[];
   archive: {
     root: string;
     novel_dir: string;
@@ -538,7 +574,7 @@ export async function generateNovelStream(
   });
   if (!res.ok || !res.body) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
 
   await readSse(res, (event, payload) => {
@@ -556,7 +592,7 @@ export async function generateNovel(req: NovelGenerateRequest): Promise<NovelGen
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
   return res.json();
 }
@@ -740,7 +776,7 @@ export async function generateMediaStream(
   });
   if (!res.ok || !res.body) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
 
   await readSse(res, (event, payload) => {
@@ -1129,7 +1165,7 @@ export async function generateVideoStream(
   });
   if (!res.ok || !res.body) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
 
   await readSse(res, (event, payload) => {
@@ -1265,7 +1301,7 @@ export async function chatStream(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "请求失败");
+    throw new Error(errorMessage(err));
   }
   await readSse(res, (event, payload) => {
     if (event === "delta") handlers.onDelta(String(payload.text ?? ""));

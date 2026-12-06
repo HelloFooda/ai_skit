@@ -26,6 +26,7 @@ import hashlib
 import os
 import secrets
 import shutil
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,6 +40,26 @@ MAX_TITLE_CHARS = 40
 MAX_MESSAGES = 200
 #: 回收站目录名分隔符，与 `asset_store.TRASH_SEP` 同理由：标题常带 `-`。
 TRASH_SEP = "~"
+
+#: 按会话 id 的写锁。`append_message` 是「读整份文件 → 改 → 写回」，
+#: 没有锁时并发追加会互相覆盖：实测 6 线程 × 10 条 = 60 条，只剩 13 条，零报错。
+#: 这不是理论风险——前端 AIGC 的 `appendSessionMessage` 与自由对话的落库是两条
+#: 独立请求，快速连点或流未结束就切模式都会并发写同一个会话文件。
+#:
+#: 用进程内锁而不是 `fcntl.flock`：本项目是单机单进程 uvicorn，跨进程并发不在
+#: 支持范围内；`flock` 在 macOS 上语义还有坑（对同一 fd 重入不阻塞）。
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(session_id: str) -> threading.Lock:
+    """取该会话的写锁，没有就建。"""
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCKS[session_id] = lock
+        return lock
 
 
 def _now() -> str:
@@ -110,6 +131,23 @@ def append_message(
 
     返回新消息本身（含 `seq`）。会话不存在抛 `AssetNotFound`。
     """
+    with _lock_for(session_id):
+        return _append_locked(
+            root, session_id, role=role, kind=kind, mode=mode, content=content, meta=meta
+        )
+
+
+def _append_locked(
+    root: str | Path | None,
+    session_id: str,
+    *,
+    role: str,
+    kind: str,
+    mode: str,
+    content: str,
+    meta: dict | None,
+) -> dict:
+    """`append_message` 的实体，调用方必须已持有该会话的写锁。"""
     session = store.load_session(root, session_id)
     messages = session.setdefault("messages", [])
     message = {

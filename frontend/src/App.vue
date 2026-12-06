@@ -456,6 +456,11 @@ async function sendAigc() {
           steps.forEach((s) => (s.state = "done"));
           // 新小说归档后刷新候选，下次直接从下拉里选，不用再手打
           void loadNovelOptions();
+          // 请求层面的取舍提示（如「已忽略 content」）必须让用户看到：
+          // 后端特意说明不能静默丢弃，前端吞掉就等于静默丢弃。
+          for (const warning of result.warnings ?? []) {
+            push({ role: "assistant", kind: "text", text: `提示：${warning}` });
+          }
           push({
             role: "assistant",
             kind: "result",
@@ -696,6 +701,9 @@ async function switchSession(id: string) {
   try {
     const detail = await getSession(id);
     activeSessionId.value = id;
+    // 确认框说「切换会话会清空它」，就必须真的清——否则草稿会跟到新会话，
+    // 用户一按发送就把 A 会话的话发进了 B 会话。
+    resetComposer();
     messages.value = [
       {
         id: ++seq,
