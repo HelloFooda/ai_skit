@@ -20,8 +20,8 @@ from ..core.schemas import (
     chapter_output,
 )
 from ..generation import video_prompts
-from ..generation.chapter_titles import normalize_chapter_title
 from ..generation.archive import archive_novel
+from ..generation.chapter_titles import normalize_chapter_title
 from ..generation.graph import PROGRESS, run_novel_pipeline, stream_novel_pipeline
 from ..generation.llm import extract_assets
 from ..knowledge.skills import catalog, load_all

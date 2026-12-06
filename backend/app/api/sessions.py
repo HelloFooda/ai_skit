@@ -21,9 +21,15 @@
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
+from loguru import logger
+from starlette.concurrency import iterate_in_threadpool
 
 from ..core.schemas import (
+    SessionChatRequest,
     SessionCreateRequest,
     SessionDeleteResult,
     SessionDetail,
@@ -33,7 +39,8 @@ from ..core.schemas import (
     SessionSummary,
 )
 from ..generation.asset_store import AssetNotFound
-from ..sessions import service
+from ..observability.logging import get_request_id, new_request_id
+from ..sessions import chat, service
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -132,3 +139,78 @@ def purge_session(session_id: str):
         return SessionDeleteResult(**service.purge_session(None, session_id))
     except AssetNotFound as exc:
         raise _not_found(exc) from exc
+
+
+def _sse(event: str, payload) -> str:
+    """一条 SSE 帧。与 `api/pipeline.py` 同格式（event 名 + JSON data）。"""
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
+
+
+@router.post("/{session_id}/chat")
+async def chat_stream(session_id: str, req: SessionChatRequest):
+    """自由对话一轮：SSE 推 `delta` / `tool`，结束时落库 user + assistant 两条消息。
+
+    先确认会话存在再开流：不存在的 id 要给 404，而不是开一条最终什么都不会写入的流。
+
+    `stream_chat` 是同步生成器（内部跑的是同步 agent），用
+    `iterate_in_threadpool` 包装，避免阻塞事件循环——与 `/generate-novel/stream` 同做法。
+    """
+    try:
+        session = service.store.load_session(None, session_id)
+    except AssetNotFound as exc:
+        raise _not_found(exc) from exc
+
+    history = list(session.get("messages") or [])
+    run_id = get_request_id()
+    if run_id == "-":
+        run_id = new_request_id()
+
+    async def events():
+        content = ""
+        meta: dict = {}
+        failed = ""
+        async for kind, payload in iterate_in_threadpool(
+            chat.stream_chat(history, req.text, run_id=run_id)
+        ):
+            if kind == "done":
+                content = payload.get("content", "")
+                meta = payload.get("meta", {})
+            elif kind == "error":
+                failed = payload.get("message", "对话失败")
+            yield _sse(kind, payload)
+
+        # 落库放在流末尾：模型输出完整后一次性写，避免半截回复进历史。
+        # 失败时也记一条 assistant 消息（kind=error），用户回看能看到当时出过错。
+        try:
+            service.append_message(
+                None, session_id, role="user", kind="text", mode="chat", content=req.text
+            )
+            if failed:
+                service.append_message(
+                    None,
+                    session_id,
+                    role="assistant",
+                    kind="error",
+                    mode="chat",
+                    content=failed,
+                )
+            else:
+                service.append_message(
+                    None,
+                    session_id,
+                    role="assistant",
+                    kind="text",
+                    mode="chat",
+                    content=content,
+                    meta=meta,
+                )
+        except Exception as exc:  # noqa: BLE001 - 落库失败不该让已经发出的流变成 500
+            logger.bind(event="chat_persist_error", run_id=run_id, error=str(exc)).exception(
+                "chat persist failed"
+            )
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
