@@ -431,7 +431,10 @@ async function sendAigc() {
           chars: chapter.content.length,
         })),
       },
-    }).catch(() => undefined);
+    }).catch((e: unknown) => {
+      // 会话落库是副作用：失败不该打断生成，但完全静默会让"历史里缺一条"无从排查
+      console.warn("[session] 用户消息落库失败", e);
+    });
 
     await generateNovelStream(
       {
@@ -480,7 +483,11 @@ async function sendAigc() {
                 storyboards: result.total_storyboards,
               },
             },
-          }).then(() => loadSessions()).catch(() => undefined);
+          })
+            .then(() => loadSessions())
+            .catch((e: unknown) => {
+              console.warn("[session] 生成结果落库失败", e);
+            });
         },
         onError: (message) => {
           finished = true;
@@ -682,8 +689,6 @@ function messageToMsg(message: SessionMessage): Omit<Msg, "id"> {
   };
 }
 
-const sessionDirty = ref(false);
-
 /** 切到某个会话：拉详情、把消息铺进对话区。有未发送草稿时先确认。 */
 async function switchSession(id: string) {
   if (id === activeSessionId.value) return;
@@ -700,7 +705,6 @@ async function switchSession(id: string) {
       },
       ...detail.messages.map((message) => ({ ...messageToMsg(message), id: ++seq })),
     ];
-    sessionDirty.value = false;
     await nextTick();
     scrollToBottom();
   } catch (e: unknown) {
@@ -730,7 +734,6 @@ function newSession() {
   ];
   activeSessionId.value = null;
   resetComposer();
-  sessionDirty.value = false;
   scrollToBottom();
 }
 
