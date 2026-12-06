@@ -670,10 +670,14 @@ function messageToMsg(message: SessionMessage): Omit<Msg, "id"> {
   if (message.kind === "error") {
     return { role: "assistant", kind: "text", tone: "error", text: message.content };
   }
+  if (message.kind === "steps") {
+    // 后端从不写 steps（进度条只活在内存里），但历史数据可能有；别渲染成空气泡
+    return { role: "assistant", kind: "text", text: message.content || "（生成过程记录）" };
+  }
   return {
     role: message.role,
     kind: "text",
-    text: message.content,
+    text: message.content || "（空消息）",
     meta: message.mode === "aigc" ? "AIGC 制作" : undefined,
   };
 }
