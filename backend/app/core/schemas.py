@@ -1287,11 +1287,32 @@ class SessionDetail(BaseModel):
 
 
 class SessionCreateRequest(BaseModel):
+    """新建会话。`title` 留空就回落到「新会话」。
+
+    空白标题必须显式挡掉：`max_length` 管不到 `"   "`，放过去会落成一条列表里
+    显示为一片空白的会话，用户点进去也分不清是哪一条。
+    """
+
     title: str = Field(default="新会话", max_length=120)
+
+    @model_validator(mode="after")
+    def _title_not_blank(self) -> "SessionCreateRequest":
+        if not self.title.strip():
+            self.title = "新会话"
+        return self
 
 
 class SessionRenameRequest(BaseModel):
+    """改名。空白标题在这里**不接受**——用户主动改名却给空白，说明是误操作，
+    回落到默认标题会静默覆盖掉原来的名字。"""
+
     title: str = Field(min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def _title_not_blank(self) -> "SessionRenameRequest":
+        if not self.title.strip():
+            raise ValueError("标题不能是空白")
+        return self
 
 
 class SessionMessageRequest(BaseModel):
