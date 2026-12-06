@@ -1,0 +1,35 @@
+# 本机隐私与 IDE 状态：不入库。
+# 写在仓库内，避免只依赖本机 ~/.gitignore_global（换机器就失效）。
+.idea/
+.workbuddy/
+.DS_Store
+*~
+
+# 真实密钥与本地运行环境
+backend/.env
+backend/.venv/
+backend/__pycache__/
+backend/.ruff_cache/
+*.py[cod]
+
+# 运行日志：LLM_LOG_DIR 可指向仓库内，日志是运行产物，不入库
+*.log
+logs/
+
+# 运行时生成的资产目录：含小说原文、生成产物、任务记录与额度账本，不入库
+assets/
+
+# 前端依赖与构建产物
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+
+# 测试用例与 PRD 评审记录属本机私有过程资产，不入库。
+# 本机全局 ~/.gitignore_global 里也有 backend/tests，这里再写死一次，换机器同样生效。
+backend/tests/
+docs/reviews/
+
+# 回收站：删除的资产目录都挪到这里，是本机数据不是项目资产。
+# 入库会把别人的误删记录和可能的版权素材一起带进仓库。
+assets/_trash/

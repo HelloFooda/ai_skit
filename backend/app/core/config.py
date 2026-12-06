@@ -55,6 +55,10 @@ class Settings(BaseSettings):
 
     # ---- 资产归档根目录；留空则用 <仓库>/assets（见 generation/archive.py）
     asset_root: str = ""
+    # ---- 会话记录目录；留空则用 <asset_root>/_sessions（见 sessions/store.py）。
+    # 放在 asset_root 下的理由：既有单测都用 patch.object(settings, "asset_root", tmpdir)
+    # 做隔离，会话随之落到同一个临时目录，不需要额外配置就能拿到干净数据。
+    session_dir: str = ""
 
 
 settings = Settings()
